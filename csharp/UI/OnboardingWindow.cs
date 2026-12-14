@@ -48,18 +48,8 @@ namespace OpenPixel.UI
         private readonly Dictionary<string, float> _hoverValue = new();
         private readonly Dictionary<string, float> _hoverTarget = new();
 
-        private static readonly (string Code, string Label)[] LanguageOptions =
-        {
-            ("system", "Same as Windows"),
-            ("en",     "English"),
-            ("es",     "Espa\u00F1ol"),
-            ("fr",     "Fran\u00E7ais"),
-            ("de",     "Deutsch"),
-            ("pt",     "Portugu\u00EAs"),
-            ("ja",     "\u65E5\u672C\u8A9E"),
-            ("zh",     "\u4E2D\u6587"),
-            ("ar",     "\u0627\u0644\u0639\u0631\u0628\u064A\u0629")
-        };
+        // Every language the app has text for, in display order.
+        private static readonly (string Code, string Label)[] LanguageOptions = OpenPixel.Core.Localization.LanguageOptions;
 
         private static string AppVersionString
         {
@@ -308,14 +298,13 @@ namespace OpenPixel.UI
 
         private static string GetLanguageDisplayLabel(string code)
         {
-            if (string.IsNullOrWhiteSpace(code) || string.Equals(code, "system", StringComparison.OrdinalIgnoreCase))
-                return "Same as Windows";
+            string normalized = OpenPixel.Core.Localization.Normalize(code);
             foreach (var opt in LanguageOptions)
             {
-                if (string.Equals(opt.Code, code, StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(opt.Code, normalized, StringComparison.OrdinalIgnoreCase))
                     return opt.Label;
             }
-            return "Same as Windows";
+            return "English";
         }
 
         private void RenderFrame()
@@ -523,7 +512,7 @@ namespace OpenPixel.UI
             _renderer.FillRoundedRect(popupRect, 8.0f, Color.FromArgb(255, 20, 20, 23));
             _renderer.DrawRoundedRect(popupRect, 8.0f, Color.FromArgb(255, 52, 52, 58), 1.0f);
 
-            string activeCode = string.IsNullOrWhiteSpace(_state.Settings.Language) ? "system" : _state.Settings.Language;
+            string activeCode = OpenPixel.Core.Localization.Normalize(_state.Settings.Language);
 
             for (int i = 0; i < LanguageOptions.Length; ++i)
             {
@@ -547,6 +536,7 @@ namespace OpenPixel.UI
                 {
                     _state.Settings.Language = capturedCode;
                     _langDropdownOpen = false;
+                    OpenPixel.Core.Localization.NotifyLanguageChanged();
                     PersistSettingChange();
                 });
             }

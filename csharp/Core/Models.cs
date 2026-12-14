@@ -130,7 +130,8 @@ namespace OpenPixel.Core
         AiAgents = 11,
         Tools = 12,
         Keys = 13,
-        About = 14
+        About = 14,
+        Configs = 15
     }
 
     public enum GameOverlayMode

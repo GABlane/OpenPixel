@@ -469,8 +469,19 @@ namespace OpenPixel.Services
             return false;
         }
 
+        // Bumped when the requested Discord scopes change, so an old token that
+        // cannot read friends asks once for permission again instead of staying
+        // silently empty.
+        public const int ScopeVersion = 2;
+
         private static async Task AuthenticateAsync(GlobalAppState state, bool allowInteractiveAuth)
         {
+            if (TokenOverrideForTest == null && state.Settings.DiscordScopeVersion < ScopeVersion)
+            {
+                // The saved token was made without the friends scope.
+                CredentialStore.Delete(FeatureCredentialTargets.DiscordToken);
+                CredentialStore.Delete(FeatureCredentialTargets.DiscordRefreshToken);
+            }
             string cached = TokenOverrideForTest ?? CredentialStore.Read(FeatureCredentialTargets.DiscordToken);
             if (!string.IsNullOrWhiteSpace(cached))
             {
@@ -516,7 +527,10 @@ namespace OpenPixel.Services
             JsonElement auth = await RequestAsync("AUTHORIZE", new
             {
                 client_id = state.Settings.DiscordClientId,
-                scopes = new[] { "rpc", "rpc.voice.read", "rpc.voice.write", "guilds" }
+                // relationships.read is what lets the friends widget read your
+                // online friends. Without it Discord answers with an error and the
+                // widget stayed empty.
+                scopes = new[] { "rpc", "rpc.voice.read", "rpc.voice.write", "guilds", "relationships.read" }
             }, 180000).ConfigureAwait(false);
             _authorizing = false;
 
@@ -544,6 +558,8 @@ namespace OpenPixel.Services
                 CredentialStore.Save(FeatureCredentialTargets.DiscordToken, token);
                 if (!string.IsNullOrWhiteSpace(newRefresh))
                     CredentialStore.Save(FeatureCredentialTargets.DiscordRefreshToken, newRefresh);
+                state.Settings.DiscordScopeVersion = ScopeVersion;
+                try { ConfigManager.SaveAtomic(state); } catch { }
             }
         }
 
@@ -825,53 +841,66 @@ namespace OpenPixel.Services
                 try
                 {
                     JsonElement root = await RequestAsync("GET_RELATIONSHIPS", null, 4000).ConfigureAwait(false);
-                    if (root.TryGetProperty("data", out JsonElement data) &&
-                        data.TryGetProperty("relationships", out JsonElement rels) &&
-                        rels.ValueKind == JsonValueKind.Array)
+                    foreach (var f in ParseRelationships(root))
                     {
-                        foreach (JsonElement rel in rels.EnumerateArray())
-                        {
-                            int rType = rel.TryGetProperty("type", out JsonElement rt) && rt.TryGetInt32(out int rv) ? rv : 0;
-                            if (rType != 1) continue; // 1 = FRIEND
-                            string presenceStatus = "";
-                            string activityName = "";
-                            if (rel.TryGetProperty("presence", out JsonElement pres))
-                            {
-                                presenceStatus = pres.TryGetProperty("status", out JsonElement st) ? (st.GetString() ?? "") : "";
-                                if (pres.TryGetProperty("activity", out JsonElement act) && act.ValueKind == JsonValueKind.Object)
-                                    activityName = act.TryGetProperty("name", out JsonElement an) ? (an.GetString() ?? "") : "";
-                            }
-                            if (string.IsNullOrEmpty(presenceStatus) ||
-                                presenceStatus.Equals("offline", StringComparison.OrdinalIgnoreCase) ||
-                                presenceStatus.Equals("invisible", StringComparison.OrdinalIgnoreCase))
-                                continue;
-
-                            string name = "";
-                            string uid = "";
-                            if (rel.TryGetProperty("user", out JsonElement user))
-                            {
-                                uid = user.TryGetProperty("id", out JsonElement idEl) ? (idEl.GetString() ?? "") : "";
-                                if (user.TryGetProperty("global_name", out JsonElement gn) && gn.ValueKind == JsonValueKind.String)
-                                    name = gn.GetString() ?? "";
-                                if (string.IsNullOrWhiteSpace(name) && user.TryGetProperty("username", out JsonElement un))
-                                    name = un.GetString() ?? "";
-                            }
-                            if (string.IsNullOrWhiteSpace(name) || !seen.Add(name)) continue;
-
-                            result.Add(new OnlineFriendInfo
-                            {
-                                Id = "dc-" + (string.IsNullOrEmpty(uid) ? name : uid),
-                                Name = name,
-                                Platform = FriendPlatform.Discord,
-                                Status = presenceStatus.Equals("idle", StringComparison.OrdinalIgnoreCase) ? "Away"
-                                       : presenceStatus.Equals("dnd", StringComparison.OrdinalIgnoreCase) ? "Busy"
-                                       : (string.IsNullOrEmpty(activityName) ? "Online" : "Playing"),
-                                Activity = activityName
-                            });
-                        }
+                        if (seen.Add(f.Name)) result.Add(f);
                     }
                 }
                 catch { }
+            }
+            return result;
+        }
+
+        // GET_RELATIONSHIPS reply to online friends. Public and pure so
+        // `--friends-test` can prove the Discord source fills the widget.
+        public static List<OnlineFriendInfo> ParseRelationships(JsonElement root)
+        {
+            var result = new List<OnlineFriendInfo>();
+            if (root.ValueKind != JsonValueKind.Object) return result;
+            if (!root.TryGetProperty("data", out JsonElement data) ||
+                !data.TryGetProperty("relationships", out JsonElement rels) ||
+                rels.ValueKind != JsonValueKind.Array)
+                return result;
+
+            foreach (JsonElement rel in rels.EnumerateArray())
+            {
+                int rType = rel.TryGetProperty("type", out JsonElement rt) && rt.TryGetInt32(out int rv) ? rv : 0;
+                if (rType != 1) continue; // 1 = FRIEND
+                string presenceStatus = "";
+                string activityName = "";
+                if (rel.TryGetProperty("presence", out JsonElement pres))
+                {
+                    presenceStatus = pres.TryGetProperty("status", out JsonElement st) ? (st.GetString() ?? "") : "";
+                    if (pres.TryGetProperty("activity", out JsonElement act) && act.ValueKind == JsonValueKind.Object)
+                        activityName = act.TryGetProperty("name", out JsonElement an) ? (an.GetString() ?? "") : "";
+                }
+                if (string.IsNullOrEmpty(presenceStatus) ||
+                    presenceStatus.Equals("offline", StringComparison.OrdinalIgnoreCase) ||
+                    presenceStatus.Equals("invisible", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                string name = "";
+                string uid = "";
+                if (rel.TryGetProperty("user", out JsonElement user))
+                {
+                    uid = user.TryGetProperty("id", out JsonElement idEl) ? (idEl.GetString() ?? "") : "";
+                    if (user.TryGetProperty("global_name", out JsonElement gn) && gn.ValueKind == JsonValueKind.String)
+                        name = gn.GetString() ?? "";
+                    if (string.IsNullOrWhiteSpace(name) && user.TryGetProperty("username", out JsonElement un))
+                        name = un.GetString() ?? "";
+                }
+                if (string.IsNullOrWhiteSpace(name)) continue;
+
+                result.Add(new OnlineFriendInfo
+                {
+                    Id = "dc-" + (string.IsNullOrEmpty(uid) ? name : uid),
+                    Name = name,
+                    Platform = FriendPlatform.Discord,
+                    Status = presenceStatus.Equals("idle", StringComparison.OrdinalIgnoreCase) ? "Away"
+                           : presenceStatus.Equals("dnd", StringComparison.OrdinalIgnoreCase) ? "Busy"
+                           : (string.IsNullOrEmpty(activityName) ? "Online" : "Playing"),
+                    Activity = activityName
+                });
             }
             return result;
         }
@@ -1036,6 +1065,26 @@ namespace OpenPixel.Services
                 }
             }
             catch { }
+        }
+
+        // One plain sentence with the fix, so the user never reads a raw error.
+        public static string PlainError(string raw)
+        {
+            string e = (raw ?? "").Trim();
+            if (e.Length == 0) return "";
+            if (e.Contains("not running", StringComparison.OrdinalIgnoreCase))
+                return "Discord is not open on this PC. Open the Discord app, then press Connect again.";
+            if (e.Contains("expired", StringComparison.OrdinalIgnoreCase))
+                return "Discord needs your permission again. Press Connect, then press Authorize in the Discord window.";
+            if (e.Contains("did not answer", StringComparison.OrdinalIgnoreCase))
+                return "Discord did not answer. Sign in to the Discord app on this PC, then press Connect again.";
+            if (e.Contains("closed the connection", StringComparison.OrdinalIgnoreCase))
+                return "Discord closed the link. Open Discord, then press Connect again.";
+            if (e.Contains("cancelled", StringComparison.OrdinalIgnoreCase) || e.Contains("did not return", StringComparison.OrdinalIgnoreCase))
+                return "OpenPixel was not approved. Press Connect again, then press Authorize in the Discord window.";
+            if (e.Contains("Client ID", StringComparison.OrdinalIgnoreCase) || e.Contains("client_id", StringComparison.OrdinalIgnoreCase))
+                return "The Client ID is not right. Copy it again from the Discord page and paste it here.";
+            return "Discord said: " + e + " Press Connect again.";
         }
 
         private static void SetError(GlobalAppState state, string error)

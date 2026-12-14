@@ -232,7 +232,11 @@ namespace OpenPixel.UI
             float cwdW = Math.Max(48.0f, shellChip.X - 6.0f - cwdX);
             var cwdPill = new RectangleF(cwdX, y + 1.0f, cwdW, 22.0f);
             r.FillRoundedRect(cwdPill, 7.0f, Color.FromArgb(theme.IsLight ? 16 : 22, theme.TextPrimary.R, theme.TextPrimary.G, theme.TextPrimary.B));
-            r.DrawTextStr(ShortenPath(cwd, 48), new RectangleF(cwdPill.X + 8.0f, cwdPill.Y, Math.Max(16.0f, cwdPill.Width - 16.0f), cwdPill.Height),
+            // Budget the characters by the room the chips leave. Shortening to 48 characters
+            // and then cutting the pill to 32 px used to hide the whole path behind an ellipsis.
+            int cwdChars = Math.Clamp((int)((cwdW - 18.0f) / 6.4f), 6, 48);
+            if (cwdW >= 62.0f)
+            r.DrawTextStr(ShortenPath(cwd, cwdChars), new RectangleF(cwdPill.X + 8.0f, cwdPill.Y, Math.Max(16.0f, cwdPill.Width - 16.0f), cwdPill.Height),
                 8.8f, false, theme.TextMuted, mono: true);
             r.AddHitRegion("term-cwd", cwdPill, () => FeatureActions.PickTerminalFolder(state));
 
@@ -304,7 +308,7 @@ namespace OpenPixel.UI
             if (selYear < 2008 || selYear > curYear) selYear = curYear;
 
             r.DrawTextStr("GitHub", new RectangleF(x, y - 1.0f, 90.0f, 24.0f), 15.0f, true, theme.TextPrimary);
-            r.DrawTextStr(user.Length > 0 ? $"@{user} · {(state.GitHub.ShowReposView ? $"{state.GitHub.Repos.Count} repos" : selYear.ToString(CultureInfo.InvariantCulture))}" : "Your GitHub graph & repos",
+            r.DrawTextStr(user.Length > 0 ? $"@{user} · {(state.GitHub.ShowReposView ? state.GitHub.Repos.Count + " " + Localization.T("repos") : selYear.ToString(CultureInfo.InvariantCulture))}" : "Your GitHub graph & repos",
                 new RectangleF(x, y + 21.0f, w - 310.0f, 15.0f), 9.2f, false, theme.TextMuted);
 
             // Header controls: [Repos/Graph] [< YYYY >] [User] [Sync]
@@ -355,7 +359,7 @@ namespace OpenPixel.UI
             {
                 if (state.GitHub.ReposLoading && state.GitHub.Repos.Count == 0)
                 {
-                    r.DrawTextStr($"Loading repositories for @{user}…", new RectangleF(x, y + 96.0f, w, 20.0f),
+                    r.DrawTextStr(Localization.T("Loading repositories for") + " @" + user + "…", new RectangleF(x, y + 96.0f, w, 20.0f),
                         10.2f, false, theme.TextMuted, hAlign: StringAlignment.Center);
                     return;
                 }
@@ -363,7 +367,7 @@ namespace OpenPixel.UI
                 {
                     string msg = !string.IsNullOrWhiteSpace(state.GitHub.ReposError)
                         ? state.GitHub.ReposError
-                        : $"No public repositories found for @{user}.";
+                        : Localization.T("No public repositories found for") + " @" + user + ".";
                     FeatureEmpty(r, x, y + 44.0f, w, 156.0f, "github", "No repositories", msg, theme);
                     return;
                 }
@@ -471,7 +475,13 @@ namespace OpenPixel.UI
             float statY = y + 38.0f;
             float colW = w / 4.0f;
             string[] numbers = { state.GitHub.Total.ToString("N0", CultureInfo.InvariantCulture), state.GitHub.Today.ToString(), state.GitHub.CurrentStreak.ToString(), state.GitHub.LongestStreak.ToString() };
-            string[] labels = { $"total in {selYear}", "today", "day streak", "longest" };
+            string[] labels =
+            {
+                Localization.T("total in") + " " + selYear.ToString(CultureInfo.InvariantCulture),
+                Localization.T("today"),
+                Localization.T("day streak"),
+                Localization.T("longest")
+            };
             for (int i = 0; i < 4; i++)
             {
                 var cell = new RectangleF(x + i * colW, statY, colW - 4.0f, 34.0f);
@@ -561,15 +571,22 @@ namespace OpenPixel.UI
             }
 
             float legendY = gy + gridH + 10.0f;
-            r.DrawTextStr("Less", new RectangleF(x, legendY, 34.0f, 12.0f), 8.2f, false, FeatureInk(theme, 110));
+            // English keeps its 34 px label; a longer translated word pushes the swatches
+            // and the "More" label to the right, still inside the card.
+            float lessW = 34.0f + TranslatedExtra(r, state, "Less", 8.2f, false);
+            r.DrawTextStr("Less", new RectangleF(x, legendY, lessW, 12.0f), 8.2f, false, FeatureInk(theme, 110));
+            float swatchX = x + lessW + 2.0f;
             for (int i = 0; i < 5; i++)
-                r.FillRoundedRect(new RectangleF(x + 36.0f + i * 11.0f, legendY + 2.0f, 8.0f, 8.0f), 1.6f,
+                r.FillRoundedRect(new RectangleF(swatchX + i * 11.0f, legendY + 2.0f, 8.0f, 8.0f), 1.6f,
                     GitHubLevelColor(theme, i));
-            r.DrawTextStr("More", new RectangleF(x + 96.0f, legendY, 36.0f, 12.0f), 8.2f, false,
+            float moreX = swatchX + 55.0f + 5.0f;
+            float moreW = 36.0f + TranslatedExtra(r, state, "More", 8.2f, false);
+            r.DrawTextStr("More", new RectangleF(moreX, legendY, moreW, 12.0f), 8.2f, false,
                 FeatureInk(theme, 110));
 
             string updated = state.GitHub.FetchedMs > 0
-                ? "Updated " + Math.Max(0, (ConfigManager.GetTickMs() - state.GitHub.FetchedMs) / 60000) + "m ago"
+                ? Localization.T("Updated") + " " +
+                  Math.Max(0, (ConfigManager.GetTickMs() - state.GitHub.FetchedMs) / 60000) + Localization.T("m ago")
                 : "";
             r.DrawTextStr(updated, new RectangleF(x, legendY, w, 12.0f), 7.8f, false, FeatureInk(theme, 85),
                 hAlign: StringAlignment.Far);
@@ -882,9 +899,9 @@ namespace OpenPixel.UI
             {
                 r.DrawTextStr("Connect Discord (1-time setup)", new RectangleF(x, y + 40.0f, w, 18.0f), 10.8f, true, theme.TextPrimary);
                 r.DrawTextStr(
-                    "1. Open Portal → New Application → name it OpenPixel\n" +
-                    "2. OAuth2 → Redirects → add http://localhost → Save\n" +
-                    "3. Copy Client ID + Secret → click Setup & Connect",
+                    "1. Click Open Discord page. Click New Application and name it OpenPixel.\n" +
+                    "2. Click OAuth2, add the address to Redirects, then click Save Changes.\n" +
+                    "3. Copy the Client ID and the Secret. Click Setup & Connect.",
                     new RectangleF(x, y + 60.0f, w - 4.0f, 56.0f), 8.8f, false, theme.TextMuted, noWrap: false);
                 float setupW = MeasureButtonWidth(r, state, "Setup & Connect", 10.0f, true, 24.0f, 128.0f, w * 0.42f);
                 float devW = MeasureButtonWidth(r, state, "Open Portal", 9.6f, true, 22.0f, 98.0f, 120.0f);
@@ -906,7 +923,7 @@ namespace OpenPixel.UI
             if (!state.Discord.Connected)
             {
                 string line = state.Discord.Connecting
-                    ? (string.IsNullOrWhiteSpace(state.Discord.Error) ? "Waiting for Discord desktop app… Click Authorize in Discord if prompted." : state.Discord.Error)
+                    ? (string.IsNullOrWhiteSpace(state.Discord.Error) ? "Waiting for Discord desktop app… Click Authorize in Discord if prompted." : DiscordService.PlainError(state.Discord.Error))
                     : "Make sure Discord desktop is open, then click Connect. Authorize once in Discord and it stays linked.";
                 r.DrawTextStr(line, new RectangleF(x, y + 48.0f, w, 46.0f), 9.0f, false,
                     state.Discord.Error.Length > 0 && !state.Discord.Connecting
@@ -1102,8 +1119,11 @@ namespace OpenPixel.UI
                 r.DrawLucideIcon("upload", x + 26.0f, y + 69.0f, 20.0f, FeatureInk(theme, 140));
                 r.DrawTextStr("Choose a file to convert", new RectangleF(x + 44.0f, y + 48.0f, w - 150.0f, 20.0f),
                     10.0f, true, theme.TextPrimary);
+                // Two lines instead of one cut-off line: the formats and the drop hint
+                // did not fit the card in any language.
                 r.DrawTextStr("PNG, JPG, WebP, BMP, GIF or PDF · drop it anywhere on the island",
-                    new RectangleF(x + 44.0f, y + 67.0f, w - 150.0f, 16.0f), 8.2f, false, theme.TextMuted);
+                    new RectangleF(x + 44.0f, y + 64.0f, w - 150.0f, 28.0f), 8.2f, false, theme.TextMuted,
+                    noWrap: false, vAlign: StringAlignment.Near);
                 FeatureChip(r, state, "files-choose", "Choose", new RectangleF(x + w - 78.0f, y + 55.0f, 68.0f, 26.0f),
                     theme, false, () => FeatureActions.ChooseConversionFile(state));
                 r.AddHitRegion("files-drop", sourceCard, () => FeatureActions.ChooseConversionFile(state));
@@ -1203,11 +1223,19 @@ namespace OpenPixel.UI
             string folder = WallpaperService.CurrentFolder(state);
             r.DrawTextStr("Wallpapers", new RectangleF(x, y - 1.0f, 180.0f, 24.0f), 15.0f, true, theme.TextPrimary);
             r.DrawTextStr(ShortenPath(folder, 54), new RectangleF(x, y + 21.0f, w - 160.0f, 15.0f), 8.9f, false, theme.TextMuted);
-            FeatureChip(r, state, "wp-picker", "Desktop Picker", new RectangleF(x + w - 216.0f, y + 1.0f, 112.0f, 23.0f),
+            // Right-anchored chips: a longer translated word grows leftwards, so the
+            // card edge and the English layout stay where they are.
+            float pickW = 112.0f + TranslatedExtra(r, state, "Desktop Picker", 9.7f, true);
+            float foldW = 50.0f + TranslatedExtra(r, state, "Folder", 9.7f, true);
+            float nextW = 42.0f + TranslatedExtra(r, state, "Next", 9.7f, true);
+            var nextChip = new RectangleF(x + w - nextW, y + 1.0f, nextW, 23.0f);
+            var foldChip = new RectangleF(nextChip.X - 6.0f - foldW, y + 1.0f, foldW, 23.0f);
+            var pickChip = new RectangleF(foldChip.X - 6.0f - pickW, y + 1.0f, pickW, 23.0f);
+            FeatureChip(r, state, "wp-picker", "Desktop Picker", pickChip,
                 theme, true, IslandMainForm.ToggleWallpaperPicker);
-            FeatureChip(r, state, "wp-folder", "Folder", new RectangleF(x + w - 98.0f, y + 1.0f, 50.0f, 23.0f),
+            FeatureChip(r, state, "wp-folder", "Folder", foldChip,
                 theme, false, () => FeatureActions.PickWallpaperFolder(state));
-            FeatureChip(r, state, "wp-next", "Next", new RectangleF(x + w - 42.0f, y + 1.0f, 42.0f, 23.0f),
+            FeatureChip(r, state, "wp-next", "Next", nextChip,
                 theme, false, () => FeatureActions.NextWallpaper(state), state.WallpaperFiles.Count > 0);
 
             int count = state.WallpaperFiles.Count;
@@ -1266,11 +1294,16 @@ namespace OpenPixel.UI
                     theme, false, () => FeatureActions.PageWallpapers(state, 1), state.WallpaperPage < pages - 1);
             }
 
-            FeatureLabel(r, "Fit", x, y + 194.0f, 40.0f, theme);
-            float fitX = x + 38.0f;
+            // The caption keeps its English width and grows for a longer translated word,
+            // so the chips after it start where the caption really ends.
+            float fitLabelW = 40.0f + TranslatedExtra(r, state, "FIT", 8.4f, true);
+            FeatureLabel(r, "Fit", x, y + 194.0f, fitLabelW, theme);
+            float fitX = x + fitLabelW - 2.0f;
             foreach (string fit in WallpaperService.Fits)
             {
-                float chipW = fit == "Center" ? 54.0f : 44.0f;
+                // English sets the smallest comfortable width. A translated fit name grows its
+                // own chip inside the free space of this row instead of being cut off.
+                float chipW = (fit == "Center" ? 54.0f : 44.0f) + TranslatedExtra(r, state, fit, 9.7f, true);
                 FeatureChip(r, state, "wp-fit-" + fit, fit,
                     new RectangleF(fitX, y + 190.0f, chipW, 22.0f), theme,
                     string.Equals(fit, state.Settings.WallpaperFit, StringComparison.OrdinalIgnoreCase),

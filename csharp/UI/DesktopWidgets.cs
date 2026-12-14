@@ -29,7 +29,7 @@ namespace OpenPixel.UI
         private readonly System.Windows.Forms.Timer _analogSweepTimer;
         private readonly float[] _netHist = new float[24];
         private int _quoteIndex = Math.Abs(DateTime.Today.DayOfYear);
-        private static readonly string[] CuratedQuotes =
+        internal static readonly string[] CuratedQuotes =
         {
             "Simplicity is the ultimate sophistication.",
             "Focus on the signal, ignore the noise.",
@@ -1255,7 +1255,8 @@ namespace OpenPixel.UI
 
             if (readings.Count == 0)
             {
-                bool hasBattery = SystemInformation.PowerStatus.PowerLineStatus != PowerLineStatus.Unknown;
+                // A desktop reports no battery at all. It must not show a made-up 100% one.
+                bool hasBattery = WindowsSystemHooks.HasBattery;
                 if (!hasBattery)
                 {
                     _renderer.DrawTextStr("No battery on this PC", new RectangleF(16, 60, Width - 32, 20), 9.5f * k, false, muted, hAlign: StringAlignment.Center);
@@ -1377,7 +1378,7 @@ namespace OpenPixel.UI
                 }
             });
 
-            _renderer.DrawTextStr($"{_state.FocusTimerTotalMin} + {_state.FocusTimerBreakMin} min",
+            _renderer.DrawTextStr(_state.FocusTimerTotalMin + " + " + _state.FocusTimerBreakMin + " " + Localization.T("min"),
                 new RectangleF(rx, 38.0f * k, rw, 18.0f * k), 10.2f * k, false, muted);
 
             float btnD = 30.0f * k;
@@ -1534,16 +1535,20 @@ namespace OpenPixel.UI
                 _renderer.DrawTextStr("Add symbols in Settings", new RectangleF(16, 56, Width - 32, 20), 9.0f * k, false, muted, hAlign: StringAlignment.Center);
             }
 
+            // Plain words: the last update, or that the price is old or the source is down.
+            string stockStatus = StockQuotes.StatusLine(StockQuotes.LastUpdateMs, Environment.TickCount64, shown > 0, StockQuotes.LastError);
+            _renderer.DrawTextStr(stockStatus, new RectangleF(16, Height - 20.0f * k, Width - 32, 14.0f * k), 7.6f * k, false, faint);
+
             _renderer.AddHitRegion("stocks-refresh", new RectangleF(2, 2, Width - 4, Height - 4), () =>
             {
-                StockQuotes.Refresh(_state.Settings.StockSymbols);
+                StockQuotes.Refresh(_state.Settings.StockSymbols, _state);
                 RenderNow();
             });
         }
 
         private void UpdateStockWidget()
         {
-            StockQuotes.Refresh(_state.Settings.StockSymbols);
+            StockQuotes.Refresh(_state.Settings.StockSymbols, _state);
         }
 
         // ------------------------------------------------------------------
@@ -1993,10 +1998,14 @@ namespace OpenPixel.UI
             List<OnlineFriendInfo> snapshot;
             bool loading;
             string statusNote;
+            string discordNote, steamNote, xboxNote;
             lock (_state.SyncRoot)
             {
                 loading = _state.OnlineFriends.Loading;
                 statusNote = _state.OnlineFriends.StatusNote ?? "";
+                discordNote = _state.OnlineFriends.DiscordNote ?? "";
+                steamNote = _state.OnlineFriends.SteamNote ?? "";
+                xboxNote = _state.OnlineFriends.XboxNote ?? "";
                 snapshot = new List<OnlineFriendInfo>(_state.OnlineFriends.Friends);
             }
 
@@ -2056,7 +2065,12 @@ namespace OpenPixel.UI
             float listY = chipY + 24.0f * k;
             if (filtered.Count == 0)
             {
-                string msg = string.IsNullOrWhiteSpace(statusNote) ? "No friends online" : statusNote;
+                // The chosen source explains itself: not connected, no key, failed, or nobody online.
+                string msg = _friendsPlatformFilter == 1 ? discordNote
+                    : _friendsPlatformFilter == 2 ? xboxNote
+                    : _friendsPlatformFilter == 3 ? steamNote
+                    : statusNote;
+                if (string.IsNullOrWhiteSpace(msg)) msg = "No friends online";
                 _renderer.DrawTextStr(msg, new RectangleF(pad, listY + 22.0f * k, Width - pad * 2.0f, 34.0f * k),
                     9.4f * k, false, muted, hAlign: StringAlignment.Center, noWrap: false);
                 return;

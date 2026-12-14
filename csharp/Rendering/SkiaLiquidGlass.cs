@@ -22,7 +22,7 @@ namespace OpenPixel.Rendering
     //   + crisp subtle top-edge sheen for minimal CPU/GPU usage.
     // - Low idle RAM: compact 960x540 wallpaper cache + zero-copy reusable DIB.
     // ========================================================================
-    public sealed class SkiaLiquidGlass : IDisposable
+    public sealed partial class SkiaLiquidGlass : IDisposable
     {
         // Fast, lightweight curved-edge optical glass refraction shader (no heavy SDF loops).
         // Runs ONLY when _zoneBitmap refreshes (cached for spring/hover frames -> 0ms hover cost).
@@ -148,6 +148,10 @@ half4 main(float2 fragCoord) {
         private IntPtr _lastPrintHwnd;
         private long _lastPrintMs;
         private int _printInFlight;
+        private long _printStartedMs;
+        // Frames that gave up on the picture of the window behind the notch.
+        // A harness reads this to prove the wait is bounded.
+        public static long CaptureWaitsTooLong;
         private int _printVersion;
         private int _lastRenderedPrintVersion;
         private IntPtr _cachedLiveWallHwnd;
@@ -269,16 +273,32 @@ half4 main(float2 fragCoord) {
             return IntPtr.Zero;
         }
 
-        private void KickAsyncPrintWindow(IntPtr targetHwnd, Rectangle targetBounds)
+        // Cost of the live-wallpaper capture path, read by --idle-test.
+        public static long LivePrintCount;
+        public static double LivePrintMs;
+
+        private bool KickAsyncPrintWindow(IntPtr targetHwnd, Rectangle targetBounds, ManualResetEventSlim signal = null)
         {
             if (Interlocked.CompareExchange(ref _printInFlight, 1, 0) != 0)
-                return;
+            {
+                // A PrintWindow that the other app never answers used to keep this
+                // flag set for ever: every later frame skipped the capture and the
+                // notch stayed on the black fallback. After a few seconds the flag
+                // is released so a fresh capture can try again.
+                if (Environment.TickCount64 - Interlocked.Read(ref _printStartedMs) <= 3000)
+                    return false;
+                Interlocked.Exchange(ref _printInFlight, 0);
+                if (Interlocked.CompareExchange(ref _printInFlight, 1, 0) != 0) return false;
+            }
+            Interlocked.Exchange(ref _printStartedMs, Environment.TickCount64);
 
             int capW = Math.Clamp(targetBounds.Width, 16, 3840);
             int capH = Math.Clamp(targetBounds.Height, 16, 2160);
             Task.Run(() =>
-            {
+            { try { IslandMainForm.JobThreads[Environment.CurrentManagedThreadId] = "live-wallpaper"; } catch { }
                 Bitmap compact = null;
+                long liveStart = Environment.TickCount64;
+                try { CaptureThreadIds[WindowsSystemHooks.CurrentOsThreadId()] = 1; } catch { }
                 try
                 {
                     using (var raw = new Bitmap(capW, capH, PixelFormat.Format32bppPArgb))
@@ -320,6 +340,7 @@ half4 main(float2 fragCoord) {
                     }
                     oldBmp?.Dispose();
                     Interlocked.Increment(ref _printVersion);
+                    Interlocked.Increment(ref LivePrintCount);
                     // Wake UI thread immediately so Liquid Glass / Acrylic repaints with the fresh
                     // window capture instead of staying stuck on the wallpaper fallback.
                     try { WindowsSystemHooks.RequestUiWake(); } catch { }
@@ -328,9 +349,12 @@ half4 main(float2 fragCoord) {
                 finally
                 {
                     compact?.Dispose();
+                    LivePrintMs += Environment.TickCount64 - liveStart;
+                    signal?.Set();
                     Volatile.Write(ref _printInFlight, 0);
                 }
             });
+            return true;
         }
 
         /// <summary>
@@ -340,54 +364,54 @@ half4 main(float2 fragCoord) {
         /// (Opera, Chrome, VS Code, etc.) OR a live wallpaper renderer (Wallpaper Engine, Lively Wallpaper) —
         /// using non-blocking background PrintWindow(PW_RENDERFULLCONTENT) so the UI thread never stutters.
         /// </summary>
-        private bool CaptureWindowSync(IntPtr targetHwnd, Rectangle targetBounds)
+        /// <summary>
+        /// Starts the background capture and waits for it for at most waitMs.
+        /// PrintWindow asks the other app's window to draw itself, so an unlimited
+        /// wait on the UI thread hangs the island when that app cannot answer. A drag
+        /// from Explorer is the worst case: Explorer sits in its own drag loop and
+        /// waits for the drop that this very frame is holding up, so neither side can
+        /// continue. The island froze, Windows drew its black "not responding" ghost
+        /// around it, and the only way out was to close the app.
+        /// The capture keeps running after the wait and lands in _printWinBmp for the
+        /// next frame, so a slow app costs one wallpaper frame, never the UI thread.
+        /// </summary>
+        private bool CaptureWindowBounded(IntPtr targetHwnd, Rectangle targetBounds, int waitMs)
         {
-            int capW = Math.Clamp(targetBounds.Width, 16, 3840);
-            int capH = Math.Clamp(targetBounds.Height, 16, 2160);
-            Bitmap compact = null;
-            try
+            using var done = new ManualResetEventSlim(false);
+            if (!KickAsyncPrintWindow(targetHwnd, targetBounds, done)) return false;
+            if (!done.Wait(waitMs))
             {
-                using (var raw = new Bitmap(capW, capH, PixelFormat.Format32bppPArgb))
-                {
-                    bool printed;
-                    using (var wg = Graphics.FromImage(raw))
-                    {
-                        IntPtr wHdc = wg.GetHdc();
-                        try
-                        {
-                            printed = PrintWindow(targetHwnd, wHdc, 0x00000002); // PW_RENDERFULLCONTENT
-                        }
-                        finally { wg.ReleaseHdc(wHdc); }
-                    }
-                    if (!printed) return false;
-
-                    float scale = MathF.Min(1.0f, MathF.Min(960.0f / capW, 540.0f / capH));
-                    int dw = Math.Max(16, (int)MathF.Round(capW * scale));
-                    int dh = Math.Max(16, (int)MathF.Round(capH * scale));
-                    compact = new Bitmap(dw, dh, PixelFormat.Format32bppPArgb);
-                    using (var dg = Graphics.FromImage(compact))
-                    {
-                        dg.InterpolationMode = InterpolationMode.Bilinear;
-                        dg.DrawImage(raw, 0, 0, dw, dh);
-                    }
-                }
-
-                Bitmap oldBmp;
-                lock (_printLock)
-                {
-                    oldBmp = _printWinBmp;
-                    _printWinBmp = compact;
-                    _printWinRect = targetBounds;
-                    _lastPrintHwnd = targetHwnd;
-                    _lastPrintMs = Environment.TickCount64;
-                    compact = null;
-                }
-                oldBmp?.Dispose();
-                Interlocked.Increment(ref _printVersion);
-                return true;
+                Interlocked.Increment(ref CaptureWaitsTooLong);
+                return false;
             }
-            catch { return false; }
-            finally { compact?.Dispose(); }
+            lock (_printLock) return _printWinBmp != null && _lastPrintHwnd == targetHwnd;
+        }
+
+        // Harness hook (`--shelf-test`): one bounded capture of a window that may
+        // not answer, timed, so the wait can never grow back into a freeze.
+        internal long TestBoundedCaptureMs(IntPtr hwnd, Rectangle rect, int waitMs)
+        {
+            long t0 = Environment.TickCount64;
+            CaptureWindowBounded(hwnd, rect, waitMs);
+            return Environment.TickCount64 - t0;
+        }
+
+        // Harness hook (`--shelf-drag-test`): a capture thread that never came
+        // back must not switch the backdrop off for good. Ages the in-flight
+        // flag and reports whether a new capture starts, and whether a fresh
+        // capture is still refused (so the cap still protects the UI thread).
+        internal string TestStuckCaptureRecovery()
+        {
+            Interlocked.Exchange(ref _printInFlight, 1);
+            Interlocked.Exchange(ref _printStartedMs, Environment.TickCount64 - 5000);
+            bool startedAfterStuck = KickAsyncPrintWindow(IntPtr.Zero, new Rectangle(0, 0, 64, 64));
+            long until = Environment.TickCount64 + 1500;
+            while (Volatile.Read(ref _printInFlight) != 0 && Environment.TickCount64 < until) Thread.Sleep(5);
+            Interlocked.Exchange(ref _printInFlight, 1);
+            Interlocked.Exchange(ref _printStartedMs, Environment.TickCount64);
+            bool refusedWhileFresh = !KickAsyncPrintWindow(IntPtr.Zero, new Rectangle(0, 0, 64, 64));
+            Interlocked.Exchange(ref _printInFlight, 0);
+            return $"startedAfterStuck={startedAfterStuck} refusedWhileFresh={refusedWhileFresh}";
         }
 
         private bool TryCaptureLiveBehindToCapBits(Rectangle targetRect, int capW, int capH, bool isCandy, Rectangle? hitCheckRect = null)
@@ -396,160 +420,13 @@ half4 main(float2 fragCoord) {
 
             try
             {
-                uint ownPid = (uint)Environment.ProcessId;
-                IntPtr behindHwnd = IntPtr.Zero;
-                Rectangle behindRect = Rectangle.Empty;
-                bool fullyCoveredByWindow = false;
-                // Match against the ACTUAL notch/window rect (e.g. 154x20 when idling), NOT the giant 960x560 pre-blur zone,
-                // so a smaller floating app (like Files or Task Manager) in the middle of the screen never hijacks the backdrop
-                // away from a maximized browser sitting behind the top notch!
-                Rectangle probeRect = hitCheckRect ?? targetRect;
-
-                // Fast native Rust multi-window Z-order scanner & back-to-front compositor:
-                // Captures ALL overlapping visible windows behind targetRect (e.g. Task Manager over Opera over Desktop)
-                // in exact Z-order so audio animations, hovers, and collapse-to-idle NEVER flash the desktop wallpaper!
                 if (!TryCropWallpaperToCapBits(targetRect, capW, capH))
                     FillAmbientFallbackToCapBits(capW, capH, isCandy);
 
-                if (RustNativeBridge.TryCaptureBehindRect(
-                        targetRect, probeRect, ownPid, _capDc, capW, capH,
-                        out int rustFound, out int rustDrawn, out bool rustFullCover))
-                {
-                    if (rustFound > 0)
-                    {
-                        // Real app window(s) are behind the notch: if capture failed momentarily,
-                        // return false so the caller keeps its previous valid blurred frame instead of flashing wallpaper!
-                        return rustDrawn > 0;
-                    }
-                    // No normal app window behind probeRect: fall through to check live wallpaper (Wallpaper Engine / Lively)
-                    IntPtr liveHwnd = FindLiveWallpaperHwnd(targetRect, out Rectangle liveRect);
-                    if (liveHwnd == IntPtr.Zero) return true;
-                    behindHwnd = liveHwnd;
-                    behindRect = liveRect;
-                    goto CompositeSingleFallback;
-                }
-
-                // Pure-C# fallback if openpixel_native.dll is unavailable
-                IntPtr cur = GetTopWindow(IntPtr.Zero);
-                int guard = 0;
-                while (cur != IntPtr.Zero && ++guard < 600)
-                {
-                    if (Win32Layered.IsWindowVisible(cur) && !IsIconic(cur) && !IsWindowCloaked(cur))
-                    {
-                        Win32Layered.GetWindowThreadProcessId(cur, out uint pid);
-                        if (pid != ownPid && pid != 0)
-                        {
-                            // Skip transient floating tooltips, drop shadows, and tool-window popups
-                            long exSt = Win32Layered.GetWindowLongPtr(cur, -20).ToInt64();
-                            if ((exSt & 0x00000080L) == 0) // not WS_EX_TOOLWINDOW
-                            {
-                                var cls = new StringBuilder(64);
-                                Win32Layered.GetClassNameW(cur, cls, cls.Capacity);
-                                string cName = cls.ToString();
-                                if (!cName.Equals("Progman", StringComparison.OrdinalIgnoreCase) &&
-                                    !cName.Equals("WorkerW", StringComparison.OrdinalIgnoreCase) &&
-                                    !cName.Equals("Shell_TrayWnd", StringComparison.OrdinalIgnoreCase) &&
-                                    !cName.Equals("Shell_SecondaryTrayWnd", StringComparison.OrdinalIgnoreCase) &&
-                                    !cName.Equals("Windows.UI.Core.CoreWindow", StringComparison.OrdinalIgnoreCase) &&
-                                    !cName.Equals("SysShadow", StringComparison.OrdinalIgnoreCase) &&
-                                    !cName.Equals("tooltips_class32", StringComparison.OrdinalIgnoreCase))
-                                {
-                                    if (Win32Layered.GetWindowRect(cur, out var wr))
-                                    {
-                                        var r = Rectangle.FromLTRB(wr.left, wr.top, wr.right, wr.bottom);
-                                        if (r.Width >= 200 && r.Height >= 120 && r.IntersectsWith(probeRect))
-                                        {
-                                            behindHwnd = cur;
-                                            behindRect = r;
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    cur = Win32Layered.GetWindow(cur, 2); // GW_HWNDNEXT
-                }
-
-                // If desktop is visible behind the notch, check for Wallpaper Engine / Lively Wallpaper
-                if (behindHwnd == IntPtr.Zero)
-                {
-                    behindHwnd = FindLiveWallpaperHwnd(targetRect, out behindRect);
-                }
-
-                // Only paint desktop wallpaper underneath if no opaque window completely covers targetRect
-                fullyCoveredByWindow = behindHwnd != IntPtr.Zero && behindRect.Contains(targetRect);
-                if (!fullyCoveredByWindow)
-                {
-                    if (!TryCropWallpaperToCapBits(targetRect, capW, capH))
-                        FillAmbientFallbackToCapBits(capW, capH, isCandy);
-                }
-
-                if (behindHwnd == IntPtr.Zero) return true;
-
-                CompositeSingleFallback:
-                long now = Environment.TickCount64;
-                bool missingOrNewWindow;
-                bool stale;
-                lock (_printLock)
-                {
-                    missingOrNewWindow = _printWinBmp == null || _lastPrintHwnd != behindHwnd;
-                    stale = Math.Abs(_printWinRect.Width - behindRect.Width) > 2 ||
-                            Math.Abs(_printWinRect.Height - behindRect.Height) > 2 ||
-                            (now - _lastPrintMs) >= 240;
-                }
-
-                // Critical anti-flicker & Settings-click-1 fix: on a brand-new window behind the notch OR Settings,
-                // capture synchronously ONCE so frame 1 ALWAYS shows the real browser/app behind it instead of flashing
-                // the desktop wallpaper! All subsequent 240ms refreshes run 100% asynchronously on the background thread.
-                if (missingOrNewWindow)
-                {
-                    if (!CaptureWindowSync(behindHwnd, behindRect) && fullyCoveredByWindow)
-                    {
-                        if (!TryCropWallpaperToCapBits(targetRect, capW, capH))
-                            FillAmbientFallbackToCapBits(capW, capH, isCandy);
-                    }
-                }
-                else if (stale)
-                {
-                    KickAsyncPrintWindow(behindHwnd, behindRect);
-                }
-
-                lock (_printLock)
-                {
-                    if (_printWinBmp == null || _lastPrintHwnd != behindHwnd)
-                    {
-                        if (fullyCoveredByWindow)
-                        {
-                            if (!TryCropWallpaperToCapBits(targetRect, capW, capH))
-                                FillAmbientFallbackToCapBits(capW, capH, isCandy);
-                        }
-                        return true;
-                    }
-
-                    Rectangle useRect = _printWinRect.IsEmpty ? behindRect : _printWinRect;
-                    Rectangle inter = Rectangle.Intersect(targetRect, useRect);
-                    if (inter.Width <= 0 || inter.Height <= 0) return true;
-
-                    float bx = (float)_printWinBmp.Width / Math.Max(1, useRect.Width);
-                    float by = (float)_printWinBmp.Height / Math.Max(1, useRect.Height);
-                    int srcX = Math.Clamp((int)MathF.Round((inter.Left - useRect.Left) * bx), 0, Math.Max(0, _printWinBmp.Width - 1));
-                    int srcY = Math.Clamp((int)MathF.Round((inter.Top - useRect.Top) * by), 0, Math.Max(0, _printWinBmp.Height - 1));
-                    int srcW = Math.Clamp((int)MathF.Ceiling(inter.Width * bx), 1, Math.Max(1, _printWinBmp.Width - srcX));
-                    int srcH = Math.Clamp((int)MathF.Ceiling(inter.Height * by), 1, Math.Max(1, _printWinBmp.Height - srcY));
-
-                    float sx = (float)capW / Math.Max(1, targetRect.Width);
-                    float sy = (float)capH / Math.Max(1, targetRect.Height);
-                    int dstX = (int)MathF.Round((inter.Left - targetRect.Left) * sx);
-                    int dstY = (int)MathF.Round((inter.Top - targetRect.Top) * sy);
-                    int dstW = Math.Max(1, (int)MathF.Ceiling(inter.Width * sx));
-                    int dstH = Math.Max(1, (int)MathF.Ceiling(inter.Height * sy));
-
-                    using var cg = Graphics.FromHdc(_capDc);
-                    cg.InterpolationMode = InterpolationMode.Bilinear;
-                    cg.DrawImage(_printWinBmp, new Rectangle(dstX, dstY, dstW, dstH), new Rectangle(srcX, srcY, srcW, srcH), GraphicsUnit.Pixel);
-                    return true;
-                }
+                // The backdrop is the real screen area behind the island: the
+                // wallpaper, then every window that overlaps that area, in z-order,
+                // each clipped to its own bounds. See SkiaLiquidGlass.Region.cs.
+                return TryCompositeRegionToCapBits(targetRect, capW, capH);
             }
             catch
             {
@@ -587,6 +464,26 @@ half4 main(float2 fragCoord) {
         private int _lastTintKey;
         private SurfaceTheme _lastTheme;
         private long _lastRecomputeMs;
+        private long _lastBackdropEpoch;
+        private static long _backdropEpoch;
+        // Set when a tab, app or island change needs a new picture at once: every
+        // window shot is taken again and no cached copy is reused.
+
+        /// <summary>
+        /// Drops the cached glass and takes a new picture on the next frame, so an
+        /// old page can never stay behind the glass after a tab or app switch.
+        /// </summary>
+        public static void InvalidateBackdrop()
+        {
+            Interlocked.Increment(ref _backdropEpoch);
+            RequestFreshShots();
+        }
+
+        // --perf-test: where the Settings glass frame time goes (capture / blur / draw).
+        public static double PerfCaptureMs;
+        public static double PerfFilterMs;
+        public static double PerfDrawMs;
+        public static int PerfCalls;
 
         public double LastVariance { get; private set; }
         public ulong LastOutputHash { get; private set; }
@@ -640,6 +537,101 @@ half4 main(float2 fragCoord) {
             _capBufW = w;
             _capBufH = h;
             return true;
+        }
+
+        // How long the last backdrop capture took, in ms. A slow capture makes the
+        // next one smaller (see _fastCaptureScale).
+        public static double LastCaptureMs;
+        // "Glass clarity" setting: 0 is soft glass, 100 is clear glass.
+        public static int GlassClarity = 60;
+        private static float _fastCaptureScale = 0.65f;
+
+        /// <summary>
+        /// The glass blur radius in screen pixels. It follows the blur setting and the
+        /// Glass clarity setting, and it has a hard cap of 7 px, so the glass is always
+        /// a light blur and never a mush.
+        /// </summary>
+        public static float GlassBlurRadiusPx(float blur, int clarity, SurfaceTheme theme = SurfaceTheme.LiquidGlass)
+        {
+            float clarityK = 1.0f - Math.Clamp(clarity, 0, 100) / 100.0f * 0.78f;
+            float themeK = theme == SurfaceTheme.Acrylic ? 1.15f : (theme == SurfaceTheme.CandyGlass ? 0.85f : 1.0f);
+            return Math.Clamp(Math.Clamp(blur, 0.0f, 40.0f) * 0.26f * clarityK * themeK, 0.0f, 7.0f);
+        }
+
+        /// <summary>
+        /// One pass of glass blur: one downscale, one box blur, one upscale.
+        /// </summary>
+        public static SKBitmap BlurDownscaleUpscale(SKImage raw, int w, int h, float radiusPx, SKSamplingOptions sampling)
+        {
+            if (raw == null || w < 8 || h < 8) return null;
+            int sw = Math.Max(8, w / 4);
+            int sh = Math.Max(6, h / 4);
+            var smallInfo = new SKImageInfo(sw, sh, SKColorType.Bgra8888, SKAlphaType.Premul);
+            using var small = new SKBitmap(smallInfo);
+            using (var canvas = new SKCanvas(small))
+            {
+                canvas.Clear(SKColors.Black);
+                canvas.DrawImage(raw, new SKRect(0, 0, sw, sh),
+                    new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.Linear));
+            }
+
+            BoxBlur(small, (int)MathF.Round(radiusPx / (w / (float)sw)));
+
+            var output = new SKBitmap(new SKImageInfo(w, h, SKColorType.Bgra8888, SKAlphaType.Premul));
+            using (var canvas = new SKCanvas(output))
+            {
+                canvas.Clear(SKColors.Black);
+                canvas.DrawBitmap(small, new SKRect(0, 0, w, h), sampling);
+            }
+            return output;
+        }
+
+        /// <summary>One box blur: one horizontal pass, one vertical pass.</summary>
+        public static void BoxBlur(SKBitmap bmp, int radius)
+        {
+            if (bmp == null || radius < 1) return;
+            int w = bmp.Width, h = bmp.Height, stride = bmp.RowBytes;
+            if (w < 2 || h < 2 || stride <= 0) return;
+            byte[] src = new byte[stride * h];
+            byte[] tmp = new byte[src.Length];
+            Marshal.Copy(bmp.GetPixels(), src, 0, src.Length);
+            int win = radius * 2 + 1;
+
+            for (int y = 0; y < h; ++y)
+            {
+                int row = y * stride;
+                for (int ch = 0; ch < 4; ++ch)
+                {
+                    int sum = 0;
+                    for (int k = -radius; k <= radius; ++k)
+                        sum += src[row + Math.Clamp(k, 0, w - 1) * 4 + ch];
+                    for (int x = 0; x < w; ++x)
+                    {
+                        tmp[row + x * 4 + ch] = (byte)(sum / win);
+                        sum += src[row + Math.Clamp(x + radius + 1, 0, w - 1) * 4 + ch]
+                             - src[row + Math.Clamp(x - radius, 0, w - 1) * 4 + ch];
+                    }
+                }
+            }
+
+            for (int x = 0; x < w; ++x)
+            {
+                int col = x * 4;
+                for (int ch = 0; ch < 4; ++ch)
+                {
+                    int sum = 0;
+                    for (int k = -radius; k <= radius; ++k)
+                        sum += tmp[Math.Clamp(k, 0, h - 1) * stride + col + ch];
+                    for (int y = 0; y < h; ++y)
+                    {
+                        src[y * stride + col + ch] = (byte)(sum / win);
+                        sum += tmp[Math.Clamp(y + radius + 1, 0, h - 1) * stride + col + ch]
+                             - tmp[Math.Clamp(y - radius, 0, h - 1) * stride + col + ch];
+                    }
+                }
+            }
+
+            Marshal.Copy(src, 0, bmp.GetPixels(), src.Length);
         }
 
         private SKSurface EnsureBlurSurface(SKImageInfo info)
@@ -939,6 +931,7 @@ half4 main(float2 fragCoord) {
                 }
                 _lastRenderedPrintVersion = curPrintVer;
 
+                long tCapture = System.Diagnostics.Stopwatch.GetTimestamp();
                 bool selfCapturable = !OpenPixel.Services.WindowsSystemHooks.ShouldExcludeFromCapture(OpenPixel.Core.GlobalAppState.Instance);
                 ulong hash;
                 if (selfCapturable)
@@ -961,6 +954,9 @@ half4 main(float2 fragCoord) {
                         return false;
                 }
 
+                ++PerfCalls;
+                PerfCaptureMs = System.Diagnostics.Stopwatch.GetElapsedTime(tCapture).TotalMilliseconds;
+                long tFilter = System.Diagnostics.Stopwatch.GetTimestamp();
                 bool cacheHit = (hash == _lastHash &&
                                  capW == _lastW &&
                                  capH == _lastH &&
@@ -1033,7 +1029,10 @@ half4 main(float2 fragCoord) {
                     }
                 }
 
+                PerfFilterMs = System.Diagnostics.Stopwatch.GetElapsedTime(tFilter).TotalMilliseconds;
+                long tDraw = System.Diagnostics.Stopwatch.GetTimestamp();
                 DrawOutput(targetGraphics, dipX, dipY, dipW, dipH);
+                PerfDrawMs = System.Diagnostics.Stopwatch.GetElapsedTime(tDraw).TotalMilliseconds;
                 return true;
             }
             catch (Exception ex)
@@ -1091,6 +1090,18 @@ half4 main(float2 fragCoord) {
                 float safeBlur = Math.Clamp(blurRadiusPx, 0.0f, 40.0f);
                 long now = Environment.TickCount64;
 
+                // A tab, app or island change asks for the new picture at once.
+                long backdropEpoch = Interlocked.Read(ref _backdropEpoch);
+                if (backdropEpoch != _lastBackdropEpoch)
+                {
+                    _lastBackdropEpoch = backdropEpoch;
+                    _lastRecomputeMs = 0;
+                    _lastHash = 0;
+                    try { _zoneBitmap?.Dispose(); } catch { }
+                    _zoneBitmap = null;
+                    _zoneRect = Rectangle.Empty;
+                }
+
                 bool zoneCovers = _zoneBitmap != null &&
                                   _zoneRect.Left <= screenRect.Left &&
                                   _zoneRect.Top <= screenRect.Top &&
@@ -1143,17 +1154,23 @@ half4 main(float2 fragCoord) {
                 if (_zoneBitmap != null && _zoneRect.Width > zoneW) zoneW = Math.Min(_zoneRect.Width, 1920);
                 if (_zoneBitmap != null && _zoneRect.Height > zoneH) zoneH = Math.Min(_zoneRect.Height, 1080);
                 int zx = Math.Clamp(centerX - zoneW / 2, mon.Left, Math.Max(mon.Left, mon.Right - zoneW));
-                int zy = Math.Clamp(screenRect.Top, mon.Top, Math.Max(mon.Top, mon.Bottom - zoneH));
+                // Anchor top-edge notch/island strictly to mon.Top so opening or switching tabs
+                // NEVER shifts _zoneRect vertically and shakes the blurred glass behind the notch!
+                int rawTop = Math.Abs(screenRect.Top - mon.Top) <= 64 ? mon.Top : screenRect.Top;
+                int zy = Math.Clamp(rawTop, mon.Top, Math.Max(mon.Top, mon.Bottom - zoneH));
                 zoneW = Math.Min(zoneW, mon.Right - zx);
                 zoneH = Math.Min(zoneH, mon.Bottom - zy);
                 var targetZone = new Rectangle(zx, zy, zoneW, zoneH);
 
-                // Crisp 0.65x internal blur/refraction scale (2.4x faster instant response, visually identical under Gaussian blur + HighQualityBilinear)
-                int capW = Math.Clamp((int)MathF.Round(targetZone.Width * 0.65f), 48, 1280);
-                int capH = Math.Clamp((int)MathF.Round(targetZone.Height * 0.65f), 24, 720);
+                // Keep a rock-steady 0.65x internal blur scale (never oscillate between 0.5x and 0.65x,
+                // which caused visible ±1px glass shake when opening or switching tabs).
+                _fastCaptureScale = 0.65f;
+                int capW = Math.Clamp((int)MathF.Round(targetZone.Width * _fastCaptureScale), 48, 1280);
+                int capH = Math.Clamp((int)MathF.Round(targetZone.Height * _fastCaptureScale), 24, 720);
                 int totalPixels = capW * capH;
 
                 bool notchSelfCapturable = !OpenPixel.Services.WindowsSystemHooks.ShouldExcludeFromCapture(OpenPixel.Core.GlobalAppState.Instance);
+                long capStart = Stopwatch.GetTimestamp();
                 ulong hash;
                 if (notchSelfCapturable)
                 {
@@ -1188,6 +1205,7 @@ half4 main(float2 fragCoord) {
                     }
                     return false;
                 }
+                LastCaptureMs = Stopwatch.GetElapsedTime(capStart).TotalMilliseconds;
                 hash ^= (ulong)((int)surfaceTheme + 1) * 0x9E3779B97F4A7C15UL;
 
                 bool cacheHit = (hash == _lastHash &&
@@ -1224,11 +1242,7 @@ half4 main(float2 fragCoord) {
                         return false;
                     }
 
-                    float sigma = surfaceTheme == SurfaceTheme.Acrylic
-                        ? Math.Clamp(safeBlur * 0.38f, 1.5f, 16.0f)
-                        : (surfaceTheme == SurfaceTheme.CandyGlass
-                            ? Math.Clamp(safeBlur * 0.24f, 0.8f, 10.5f)
-                            : Math.Clamp(safeBlur * 0.20f, 0.6f, 9.0f));
+                    float blurPx = GlassBlurRadiusPx(safeBlur, GlassClarity, surfaceTheme);
 
                     var sampling = new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.None);
                     SKImage blurImg = null;
@@ -1242,19 +1256,12 @@ half4 main(float2 fragCoord) {
                             _zoneBitmap = nextBmp;
                         }
 
-                        // Step 1: Simple, silky Gaussian blur with Clamp tile mode (NEVER turns black even at max 40px blur!)
-                        SKSurface blurSurf = EnsureBlurSurface(premulInfo);
-                        using (SKColorFilter satFilter = SKColorFilter.CreateColorMatrix(GlassSaturationMatrix))
-                        using (SKImageFilter blurFilter = sigma > 0.2f ? SKImageFilter.CreateBlur(sigma, sigma, SKShaderTileMode.Clamp) : null)
-                        using (var blurPaint = new SKPaint { ImageFilter = blurFilter, ColorFilter = satFilter, IsAntialias = false })
+                        // Step 1: one light pass only. One downscale, one box blur, one
+                        // upscale. No Gaussian and no stacked filters, so the glass is
+                        // cheap and stays light, and text on top keeps full contrast.
+                        using (SKBitmap lightBmp = BlurDownscaleUpscale(rawImg, capW, capH, blurPx, sampling))
                         {
-                            if (blurSurf != null)
-                            {
-                                blurSurf.Canvas.Clear(SKColors.Transparent);
-                                blurSurf.Canvas.DrawImage(rawImg, 0, 0, sampling, blurPaint);
-                                blurSurf.Flush();
-                                blurImg = blurSurf.Snapshot();
-                            }
+                            if (lightBmp != null) blurImg = SKImage.FromBitmap(lightBmp);
                         }
 
                         BitmapData bd = _zoneBitmap.LockBits(new Rectangle(0, 0, capW, capH), ImageLockMode.ReadWrite, PixelFormat.Format32bppPArgb);
@@ -1272,7 +1279,13 @@ half4 main(float2 fragCoord) {
                             {
                                 canvas.DrawImage(rawImg, 0, 0, sampling);
                             }
-                            using (var tintPaint = new SKPaint { Color = GetBackdropTint(surfaceTheme) })
+                            // The tint follows the blur strength. Low blur stays see-through,
+                            // so the game shows through instead of a white wash.
+                            SKColor glassTint = GetBackdropTint(surfaceTheme);
+                            float tintK = 0.20f + 0.80f * Math.Clamp(safeBlur / 40.0f, 0.0f, 1.0f);
+                            glassTint = new SKColor(glassTint.Red, glassTint.Green, glassTint.Blue,
+                                (byte)Math.Clamp((int)MathF.Round(glassTint.Alpha * tintK), 0, 255));
+                            using (var tintPaint = new SKPaint { Color = glassTint })
                             {
                                 canvas.DrawRect(0, 0, capW, capH, tintPaint);
                             }
@@ -1336,11 +1349,16 @@ half4 main(float2 fragCoord) {
         {
             if (_outputBitmap == null) return;
             var prevInterp = targetGraphics.InterpolationMode;
+            var prevOffset = targetGraphics.PixelOffsetMode;
             // The source is already blurred, so plain bilinear is indistinguishable from
             // HighQualityBilinear but cheaper — and this draw now happens on every frame.
+            // HighQuality pixel offset made this single scaled blit cost ~15 ms; Half
+            // gives the same blurred pixels and draws several times faster.
             targetGraphics.InterpolationMode = InterpolationMode.Bilinear;
+            targetGraphics.PixelOffsetMode = PixelOffsetMode.Half;
             targetGraphics.DrawImage(_outputBitmap, new RectangleF(dipX, dipY, dipW, dipH));
             targetGraphics.InterpolationMode = prevInterp;
+            targetGraphics.PixelOffsetMode = prevOffset;
         }
 
         /// <summary>
@@ -1567,6 +1585,7 @@ half4 main(float2 fragCoord) {
 
         public void Dispose()
         {
+            DisposeRegionShots();
             ReleaseCaptureBuffer();
             _blurSurface?.Dispose();
             _blurSurface = null;

@@ -53,8 +53,15 @@ namespace OpenPixel.Core
         public bool HasCompletedOnboarding { get; set; } = false;
         public string LastSeenVersion { get; set; } = "";
         public string PendingUpdateNotes { get; set; } = "";
+
+        // Updates are opt-in: nothing installs by itself while this is false.
+        public bool AutoUpdateEnabled { get; set; } = false;
+        // Last version that started, so Settings can offer a one-click rollback.
+        public string LastRunVersion { get; set; } = "";
+        public string PreviousVersion { get; set; } = "";
         public bool LaunchAtStartup { get; set; } = true;
-        public string Language { get; set; } = "system";
+        // Display language: "en" (default) or "ru". A legacy "system" value reads as English.
+        public string Language { get; set; } = "en";
         public bool SlimStripUnderMaximized { get; set; } = true;
         public bool NotificationsInIsland { get; set; } = true;
         public bool VolumeInIsland { get; set; } = true;
@@ -68,6 +75,9 @@ namespace OpenPixel.Core
 
         // 2. Accessibility
         public float TextScale { get; set; } = 1.0f;
+        public float TabIconSizePercent { get; set; } = 100.0f; // 70..160% customizable top tab icon size
+        public bool ShowUsbPopups { get; set; } = true; // Toggleable USB device connect/disconnect toasts
+        public bool ReplaceWindowsToasts { get; set; } = true; // Hide native Windows desktop toast when shown in notch
         public bool HigherContrast { get; set; } = false;
         public bool ReduceMotion { get; set; } = false;
         public float NoticeDurationSec { get; set; } = 4.5f;
@@ -101,6 +111,7 @@ namespace OpenPixel.Core
         public bool DemoMusicMockup { get; set; } = false;
         public SurfaceTheme Theme { get; set; } = SurfaceTheme.LiquidGlass; // Default out of the box!
         public float GlassBlurRadius { get; set; } = 20.0f; // Clamped [0..40]
+        public int GlassClarity { get; set; } = 60; // 0 = soft glass, 100 = clear glass
         public ProgressBarStyle ProgressBar { get; set; } = ProgressBarStyle.Wave;
         public VisualizerStyle Visualizer { get; set; } = VisualizerStyle.Pixels;
         public CardBackgroundMode CardBackground { get; set; } = CardBackgroundMode.AlbumColours;
@@ -158,7 +169,7 @@ namespace OpenPixel.Core
 
         // 6. Calls & Voice
         public bool ShowGlobalMuteNotice { get; set; } = true;
-        public bool ShowVoiceWaveBar { get; set; } = true;
+        public bool ShowVoiceWaveBar { get; set; } = false;
         public string UpcomingMeetingTitle { get; set; } = "No upcoming events";
         public string UpcomingMeetingTime { get; set; } = "Calendar synced locally";
         public string UpcomingMeetingUrl { get; set; } = "";
@@ -191,14 +202,20 @@ namespace OpenPixel.Core
         public bool GameStripNetInMbps { get; set; } = true;
         public bool GameStripShowBackground { get; set; } = true;
         public List<string> GameRulesAllowList { get; set; } = new() { "VALORANT-Win64-Shipping.exe", "cs2.exe", "javaw.exe", "hl2.exe" };
+        // Apps the user marked "not a game". A blocked app never counts as a game,
+        // even when it is fullscreen or on the allow list.
+        public List<string> GameRulesBlockList { get; set; } = new();
 
         // 9. Tools (PC Deck, Bottom Notch Taskbar, Live Video Wallpaper, Shelf, API)
         public bool PcDeckEnabled { get; set; } = false; // OFF BY DEFAULT
         public int PcDeckPort { get; set; } = 47824;
         public int PcDeckTlsPort { get; set; } = 47825;
+        // Phone as a wireless extra display (frame streaming + touch). Off by default.
+        public bool SecondScreenEnabled { get; set; } = true;
         public float DeckPointerSpeed { get; set; } = 1.0f;
         public float DeckScrollSpeed { get; set; } = 1.0f;
         public bool BottomTaskbarEnabled { get; set; } = false;
+        public float TaskbarSizePercent { get; set; } = 100.0f; // 70..130% independent of Notch Size
         public bool TaskbarMultiMonitor { get; set; } = false;
         public bool TaskbarPerScreenApps { get; set; } = true;
         public bool TaskbarAutoHideMaximized { get; set; } = false; // OFF by default: always show
@@ -215,6 +232,8 @@ namespace OpenPixel.Core
         public bool PauseVideoWallpaperWhenCovered { get; set; } = true;
         public string PhotosFolder { get; set; } = "";
         public List<string> StockSymbols { get; set; } = new() { "AAPL", "MSFT", "NVDA" };
+        // A high and a low target for each symbol. 0 means no target.
+        public List<StockTarget> StockTargets { get; set; } = new();
         public bool KeepCapturesOffShelf { get; set; } = false;
         public bool LoopbackApiEnabled { get; set; } = true;
         public int LoopbackApiPort { get; set; } = 47823;
@@ -232,6 +251,9 @@ namespace OpenPixel.Core
         public int AiMaxTokens { get; set; } = 700;
         public string DiscordClientId { get; set; } = "";
         public bool DiscordAutoConnect { get; set; } = true;
+        // Which Discord permissions the saved token was made with. An older value
+        // means the friends permission is missing, so Connect asks once again.
+        public int DiscordScopeVersion { get; set; } = 0;
         public string SteamId64 { get; set; } = "";
         public bool EasySnapEnabled { get; set; } = true;
         public EasySnapShortcut EasySnapShortcut { get; set; } = EasySnapShortcut.Shift;
@@ -250,6 +272,12 @@ namespace OpenPixel.Core
         public int WallpaperRotationMinutes { get; set; } = 0;
         public int WallpaperIndex { get; set; } = 0;
         public long WallpaperLastChangeMs { get; set; } = 0;
+
+        // 11. Configs: named looks that travel as short text. Each profile keeps the
+        // same compact text the user copies, so what you send is what you store.
+        public List<ConfigProfile> Profiles { get; set; } = new();
+        // Empty means the built-in look is on.
+        public string ActiveProfile { get; set; } = "";
     }
 
     // ========================================================================
@@ -448,6 +476,12 @@ namespace OpenPixel.Core
         public PanelId ActivePanel = PanelId.Music;
         public PanelId PreviousPanel = PanelId.Music;
         public PanelId ShownPanel = PanelId.Music;
+        // Set when a tab, app or island change must get a new glass picture at once.
+        public bool GlassDirty = false;
+        // A tab change snaps the card to its new size on the next frame.
+        public bool SnapPanelNextFrame = false;
+        // When the tab changed. The renderer turns this into one timing line.
+        public long TabSwitchRequestedMs = 0;
         public bool ShowCalendarInIsland = false; // Newly shipped Calendar in the island view!
         public bool ShowControlsMixer = false;
         public int ControlsMixerScroll = 0;
@@ -491,15 +525,15 @@ namespace OpenPixel.Core
             InlineInputKind = NotchInputKind.None;
             PreviousPanel = ActivePanel;
             ActivePanel = pid;
-            if (Settings.ReduceMotion)
+            TabSwitchRequestedMs = ConfigManager.GetTickMs();
+            if (Settings.ReduceMotion || !IslandOpen)
             {
                 ShownPanel = pid;
                 PanelSpring.Snap(100.0f);
-                float h = ThemeSpec.GetExpandedHeight(pid) + (pid == PanelId.Music && ShowLyricsInIsland ? 76.0f : 0.0f);
-                CardHeightSpring.Snap(h);
             }
             else
             {
+                // Smooth spring crossfade + card width/height resize transition between tabs
                 PanelSpring.SetTarget(0.0f, false);
             }
         }
@@ -518,11 +552,11 @@ namespace OpenPixel.Core
             ActivePinnedWidgetId = widgetId;
             ShowCalendarInIsland = false;
             ShowRemindersInWidgets = false;
-            if (Settings.ReduceMotion)
+            TabSwitchRequestedMs = ConfigManager.GetTickMs();
+            if (Settings.ReduceMotion || !IslandOpen)
             {
                 ShownPanel = PanelId.Widgets;
                 PanelSpring.Snap(100.0f);
-                CardHeightSpring.Snap(ThemeSpec.GetExpandedHeight(PanelId.Widgets));
             }
             else
             {
@@ -674,6 +708,8 @@ namespace OpenPixel.Core
         public bool ObsRecordingActive = false;
         public long ObsRecordingStartMs = 0;
         public bool ChatDrawerVisible = false;
+        public bool MicPillDismissedForCall = false;
+        public int ActiveFollowMonitorIndex = -1;
         public bool LyricsDrawerVisible = false;
         public bool WebDrawerVisible = false;
         public string CurrentWebDrawerUrl = "";
@@ -794,6 +830,7 @@ namespace OpenPixel.Core
                 // Ensure Liquid Glass is the default theme out of the box!
                 state.Settings.Theme = SurfaceTheme.LiquidGlass;
                 state.Settings.GlassBlurRadius = Math.Clamp(state.Settings.GlassBlurRadius, 0.0f, 40.0f);
+                state.Settings.GlassClarity = Math.Clamp(state.Settings.GlassClarity, 0, 100);
                 state.Settings.ConfigRevision = Math.Max(state.Settings.ConfigRevision, 4);
                 state.NotchSpring.Snap(state.Settings.Shape == IslandShape.Notch ? 100.0f : 0.0f);
 
@@ -839,6 +876,7 @@ namespace OpenPixel.Core
                             lock (state.SyncRoot)
                             {
                                 loaded.GlassBlurRadius = Math.Clamp(loaded.GlassBlurRadius, 0.0f, 40.0f);
+                                loaded.GlassClarity = Math.Clamp(loaded.GlassClarity, 0, 100);
                                 loaded.CornerRadiusScale = Math.Clamp(loaded.CornerRadiusScale, 0.15f, 1.0f);
                                 loaded.HoverOpenDelaySec = Math.Clamp(loaded.HoverOpenDelaySec, 0.0f, 1.5f);
                                 loaded.TextScale = Math.Clamp(loaded.TextScale, 0.85f, 1.5f);
@@ -1164,7 +1202,16 @@ namespace OpenPixel.Core
             return sb.ToString();
         }
 
+        private static readonly object SaveGate = new();
+
         public static bool SaveAtomic(GlobalAppState state)
+        {
+            // Serialize writers: the UI timer and the updater worker can both
+            // save, and they must never share the same settings.json.tmp file.
+            lock (SaveGate) return SaveAtomicCore(state);
+        }
+
+        private static bool SaveAtomicCore(GlobalAppState state)
         {
             try
             {

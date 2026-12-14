@@ -80,6 +80,15 @@ namespace OpenPixel.Core
             return MathF.Abs(Target - Value) <= eps && MathF.Abs(Velocity) <= eps;
         }
 
+        // Within half a pixel of the target the eye cannot tell the difference, whatever
+        // the speed: land on the target and stop. A lightly damped spring that stays at
+        // 0.3 px from its target at 30 px/s keeps reporting motion for seconds, which kept
+        // the island's frame loop alive long after everything had visibly stopped.
+        public bool IsVisuallyThere(float eps = 0.5f)
+        {
+            return MathF.Abs(Target - Value) <= eps;
+        }
+
         // The hero demo's own "ease": v += (target - v) * (1 - e^(-dt * rate)).
         // Used where the demo drives a value that way instead of with a spring.
         public bool StepExponential(float elapsedSec, float rate, float speedMultiplier = 1.0f, bool reduceMotion = false)
@@ -107,7 +116,7 @@ namespace OpenPixel.Core
                 Snap(Target);
                 return false;
             }
-            if (IsSettled())
+            if (IsVisuallyThere())
             {
                 Value = Target;
                 Velocity = 0.0f;
@@ -127,7 +136,7 @@ namespace OpenPixel.Core
                 Value += Velocity * dt;
             }
 
-            if (IsSettled())
+            if (IsVisuallyThere())
             {
                 Value = Target;
                 Velocity = 0.0f;

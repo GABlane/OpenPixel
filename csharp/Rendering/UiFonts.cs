@@ -337,7 +337,24 @@ namespace OpenPixel.Rendering
             g.DrawImageUnscaled(bmp, (int)MathF.Round(centerX - bmp.Width * 0.5f), (int)MathF.Round(topY - 4.0f));
         }
 
-        public static Font Get(float sizePoints, bool bold, bool mono = false)
+        /// <summary>
+        /// Family name without its weight suffix: the embedded collection exposes each
+        /// weight as its own family ("Geist SemiBold"), so "Geist" is the base typeface.
+        /// </summary>
+        public static string BaseFamilyName(FontFamily family)
+        {
+            if (family == null) return "";
+            string name = family.Name ?? "";
+            string[] suffixes = { " SemiBold", " Semi Bold", " Semibold", " Bold", " Medium", " Regular", " Light" };
+            foreach (string suffix in suffixes)
+            {
+                if (name.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+                    return name.Substring(0, name.Length - suffix.Length);
+            }
+            return name;
+        }
+
+        public static Font Get(float sizePoints, bool bold, bool mono = false, float minPoints = 7.0f)
         {
             EnsureInitialized();
             int fontIndex = 0;
@@ -349,7 +366,8 @@ namespace OpenPixel.Rendering
             catch { }
 
             // DrawTextStr already applies TextScale; avoid shrinking or double-scaling small text.
-            float size = Math.Max(7.0f, sizePoints);
+            // minPoints is lowered only when translated text has to fit a small label box.
+            float size = Math.Max(minPoints, sizePoints);
             if (mono)
             {
                 if (_mono != null) return new Font(_mono, size, FontStyle.Regular);

@@ -383,6 +383,9 @@ namespace OpenPixel.UI
         private void RenderNow()
         {
             if (IsDisposed || !IsHandleCreated || !Visible || _rendering) return;
+            // A window that is still being sized has no drawable area; GDI+ throws
+            // "Parameter is not valid" on paths and images built from it.
+            if (Width < 8 || Height < 8) return;
             _rendering = true;
             try
             {
@@ -449,6 +452,9 @@ namespace OpenPixel.UI
                 _renderer.DrawLine(1.0f, HeaderH, lw - 1.0f, HeaderH, Color.FromArgb(28, textPrimary.R, textPrimary.G, textPrimary.B), 1.0f);
 
                 var body = new RectangleF(1.0f, HeaderH + 1.0f, lw - 2.0f, lh - HeaderH - 2.0f);
+                // Keep the body positive: a short window would make the clip path invalid.
+                if (body.Width < 2.0f) body.Width = 2.0f;
+                if (body.Height < 2.0f) body.Height = 2.0f;
                 if (_kind == 1)
                 {
                     if (_previewBitmap == null) { ClosePreview(); return; }

@@ -16,17 +16,111 @@ namespace OpenPixel.Services
     {
         private static readonly object ScanGate = new();
         private static bool _scanning;
+        private static bool _cacheLoaded;
         private static readonly HttpClient Http = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+
+        private static string GetCachePath() => Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "OpenPixel", "ai_usage_cache.json");
+
+        private sealed class CachedUsageDto
+        {
+            public long TodayInput { get; set; }
+            public long TodayOutput { get; set; }
+            public long WeekInput { get; set; }
+            public long WeekOutput { get; set; }
+            public long AllTimeInput { get; set; }
+            public long AllTimeOutput { get; set; }
+            public double TodayCostUsd { get; set; }
+            public double WeekCostUsd { get; set; }
+            public double AllTimeCostUsd { get; set; }
+            public string OpenRouterBalance { get; set; } = "";
+            public string FreebuffBalance { get; set; } = "";
+            public List<string> DetectedTools { get; set; } = new();
+            public List<AiUsageModelRow> Models { get; set; } = new();
+        }
+
+        private static void TryLoadDiskCacheOnce(GlobalAppState state)
+        {
+            if (_cacheLoaded || state == null) return;
+            _cacheLoaded = true;
+            try
+            {
+                string path = GetCachePath();
+                if (!File.Exists(path)) return;
+                string json = File.ReadAllText(path);
+                var dto = JsonSerializer.Deserialize<CachedUsageDto>(json);
+                if (dto == null) return;
+                lock (state.SyncRoot)
+                {
+                    if (state.AiUsage.Scanned) return;
+                    state.AiUsage.TodayInput = dto.TodayInput;
+                    state.AiUsage.TodayOutput = dto.TodayOutput;
+                    state.AiUsage.WeekInput = dto.WeekInput;
+                    state.AiUsage.WeekOutput = dto.WeekOutput;
+                    state.AiUsage.AllTimeInput = dto.AllTimeInput;
+                    state.AiUsage.AllTimeOutput = dto.AllTimeOutput;
+                    state.AiUsage.TodayCostUsd = dto.TodayCostUsd;
+                    state.AiUsage.WeekCostUsd = dto.WeekCostUsd;
+                    state.AiUsage.AllTimeCostUsd = dto.AllTimeCostUsd;
+                    state.AiUsage.OpenRouterBalance = dto.OpenRouterBalance ?? "";
+                    state.AiUsage.FreebuffBalance = dto.FreebuffBalance ?? "";
+                    state.AiUsage.DetectedTools.Clear();
+                    if (dto.DetectedTools != null) state.AiUsage.DetectedTools.AddRange(dto.DetectedTools);
+                    state.AiUsage.Models.Clear();
+                    if (dto.Models != null) state.AiUsage.Models.AddRange(dto.Models);
+                    state.AiUsage.Scanned = true;
+                    state.AiUsage.ScannedAtMs = 0; // Hydrated instantly; trigger silent background refresh!
+                }
+            }
+            catch { }
+        }
+
+        private static void SaveDiskCache(AiUsageSnapshot snap)
+        {
+            try
+            {
+                string path = GetCachePath();
+                string? dir = Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                var dto = new CachedUsageDto
+                {
+                    TodayInput = snap.TodayInput,
+                    TodayOutput = snap.TodayOutput,
+                    WeekInput = snap.WeekInput,
+                    WeekOutput = snap.WeekOutput,
+                    AllTimeInput = snap.AllTimeInput,
+                    AllTimeOutput = snap.AllTimeOutput,
+                    TodayCostUsd = snap.TodayCostUsd,
+                    WeekCostUsd = snap.WeekCostUsd,
+                    AllTimeCostUsd = snap.AllTimeCostUsd,
+                    OpenRouterBalance = snap.OpenRouterBalance ?? "",
+                    FreebuffBalance = snap.FreebuffBalance ?? "",
+                    DetectedTools = new List<string>(snap.DetectedTools),
+                    Models = new List<AiUsageModelRow>(snap.Models)
+                };
+                string tmp = path + ".tmp";
+                File.WriteAllText(tmp, JsonSerializer.Serialize(dto));
+                File.Move(tmp, path, overwrite: true);
+            }
+            catch { }
+        }
 
         public static void EnsureFresh(GlobalAppState state, bool force = false)
         {
             if (state == null) return;
+            TryLoadDiskCacheOnce(state);
             long now = ConfigManager.GetTickMs();
-            if (!force && state.AiUsage.Scanned && now - state.AiUsage.ScannedAtMs < 60000) return;
+            if (!force && state.AiUsage.Scanned && state.AiUsage.ScannedAtMs > 0 && now - state.AiUsage.ScannedAtMs < 120_000) return;
             if (_scanning) return;
             _scanning = true;
-            state.AiUsage.Loading = true;
-            WindowsSystemHooks.RequestUiWake();
+            // Only show "Loading..." if we have zero cached data yet; otherwise refresh silently in background!
+            bool hadCachedData = state.AiUsage.Scanned && (state.AiUsage.Models.Count > 0 || state.AiUsage.AllTimeInput > 0);
+            if (!hadCachedData)
+            {
+                state.AiUsage.Loading = true;
+                WindowsSystemHooks.RequestUiWake();
+            }
 
             _ = Task.Run(async () =>
             {
@@ -66,6 +160,7 @@ namespace OpenPixel.Services
                         state.AiUsage.Models.Clear();
                         state.AiUsage.Models.AddRange(snapshot.Models);
                     }
+                    SaveDiskCache(snapshot);
                     _scanning = false;
                     WindowsSystemHooks.RequestUiWake();
                 }

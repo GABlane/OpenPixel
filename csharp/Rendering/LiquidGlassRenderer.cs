@@ -135,14 +135,24 @@ namespace OpenPixel.Rendering
         }
 
         // Copies the current layered surface to a destination bitmap (fast backdrop cache).
+        // The backdrop cache bitmap is reused frame after frame, so its Graphics is
+        // reused too: creating one per copy was pure garbage.
+        private Bitmap _copyGraphicsFor;
+        private Graphics _copyGraphics;
+
         public bool CopySurfaceTo(Bitmap dest)
         {
             if (_managedSurface == null || dest == null || dest.Width != _surfaceW || dest.Height != _surfaceH) return false;
             try
             {
-                using var g = Graphics.FromImage(dest);
-                g.CompositingMode = CompositingMode.SourceCopy;
-                g.DrawImage(_managedSurface,
+                if (_copyGraphics == null || !ReferenceEquals(_copyGraphicsFor, dest))
+                {
+                    _copyGraphics?.Dispose();
+                    _copyGraphicsFor = dest;
+                    _copyGraphics = Graphics.FromImage(dest);
+                    _copyGraphics.CompositingMode = CompositingMode.SourceCopy;
+                }
+                _copyGraphics.DrawImage(_managedSurface,
                     new Rectangle(0, 0, dest.Width, dest.Height),
                     new Rectangle(0, 0, _managedSurface.Width, _managedSurface.Height),
                     GraphicsUnit.Pixel);
@@ -959,9 +969,20 @@ namespace OpenPixel.Rendering
                 SpringPresets.SnapDipToWholePixel(y2, _dpiScale));
         }
 
+        /// <summary>
+        /// Width of one line of text in the current draw font, measured with the same GDI+
+        /// engine and format that draws it, so a shrink-to-fit decision matches the pixels.
+        /// </summary>
+        private float MeasureLineWidth(string text, Font font, StringFormat format)
+        {
+            if (_g == null || string.IsNullOrEmpty(text) || font == null) return 0.0f;
+            return _g.MeasureString(text, font, new PointF(0.0f, 0.0f), format).Width;
+        }
+
         public float MeasureTextEndX(string text, RectangleF rect, float fontSizeDip, bool bold = false, bool mono = false)
         {
             if (_g == null || string.IsNullOrEmpty(text)) return rect.X;
+            text = Localization.T(text);
             float scale = Math.Clamp(GlobalAppState.Instance.Settings.TextScale, 0.85f, 1.5f);
             float surfaceDpi = _g.DpiY > 1.0f ? _g.DpiY : 96.0f;
             float dipToPoints = UiFonts.IsGeist ? 0.77f : 0.80f;
@@ -988,6 +1009,21 @@ namespace OpenPixel.Rendering
             StringAlignment vAlign = StringAlignment.Center, bool noWrap = true)
         {
             if (_g == null || string.IsNullOrEmpty(text) || rect.Width <= 1 || rect.Height <= 1) return;
+            long textProbeStart = System.Diagnostics.Stopwatch.GetTimestamp();
+            try { DrawTextStrCore(text, rect, fontSizeDip, bold, color, mono, hAlign, vAlign, noWrap); }
+            finally { TextMs += System.Diagnostics.Stopwatch.GetElapsedTime(textProbeStart).TotalMilliseconds; }
+        }
+
+        public static double TextMs;
+
+        private void DrawTextStrCore(
+            string text, RectangleF rect, float fontSizeDip, bool bold, Color color,
+            bool mono, StringAlignment hAlign, StringAlignment vAlign, bool noWrap)
+        {
+            // Display-language lookup. This is the single choke point for almost every
+            // label the app draws, so changing the language shows on the next repaint.
+            text = Localization.T(text);
+            TextDrawnProbe.Record(text);
             rect = new RectangleF(
                 SpringPresets.SnapDipToWholePixel(rect.X, _dpiScale),
                 SpringPresets.SnapDipToWholePixel(rect.Y, _dpiScale),
@@ -1000,22 +1036,27 @@ namespace OpenPixel.Rendering
             float surfaceDpi = _g.DpiY > 1.0f ? _g.DpiY : 96.0f;
             float dipToPoints = UiFonts.IsGeist ? 0.77f : 0.80f;
             // Ensure small secondary labels stay legible and crisp
-            float effectiveDip = fontSizeDip < 11.0f ? (fontSizeDip * 1.08f) : fontSizeDip;
-            float sz = Math.Max(7.5f, effectiveDip * scale * Math.Clamp(TextScaleMultiplier, 0.72f, 2.2f) * dipToPoints * (96.0f / surfaceDpi));
-
             // Include active FontIndex in the cache key so switching fonts in Settings updates every surface immediately.
             int activeFontIdx = GlobalAppState.Instance.Settings.FontIndex;
-            var fontKey = (FontIndex: activeFontIdx, Mono: mono, Size: MathF.Round(sz * 10.0f) / 10.0f, Bold: bold);
-            if (!_fontCache.TryGetValue(fontKey, out Font font))
+            Font PickFont(float dipSize, float minPoints = 7.5f)
             {
-                if (_fontCache.Count >= 96)
+                float effectiveDip = dipSize < 11.0f ? (dipSize * 1.08f) : dipSize;
+                float sz = Math.Max(minPoints, effectiveDip * scale * Math.Clamp(TextScaleMultiplier, 0.72f, 2.2f) * dipToPoints * (96.0f / surfaceDpi));
+                var key = (FontIndex: activeFontIdx, Mono: mono, Size: MathF.Round(sz * 10.0f) / 10.0f, Bold: bold);
+                if (!_fontCache.TryGetValue(key, out Font cachedFont))
                 {
-                    foreach (Font cached in _fontCache.Values) cached.Dispose();
-                    _fontCache.Clear();
+                    if (_fontCache.Count >= 96)
+                    {
+                        foreach (Font cached in _fontCache.Values) cached.Dispose();
+                        _fontCache.Clear();
+                    }
+                    cachedFont = UiFonts.Get(key.Size, bold, mono, 6.0f);
+                    _fontCache[key] = cachedFont;
                 }
-                font = UiFonts.Get(fontKey.Size, bold, mono);
-                _fontCache[fontKey] = font;
+                return cachedFont;
             }
+
+            Font font = PickFont(fontSizeDip);
 
             var formatKey = (H: hAlign, V: vAlign, NoWrap: noWrap);
             if (!_formatCache.TryGetValue(formatKey, out StringFormat sf))
@@ -1028,6 +1069,37 @@ namespace OpenPixel.Rendering
                     FormatFlags = noWrap ? StringFormatFlags.NoWrap : 0
                 };
                 _formatCache[formatKey] = sf;
+            }
+
+            // A single-line label steps its size down until it fits its box, in every
+            // language. Translated text runs longer than its English source, and some English
+            // labels are cramped too (a long file name, a long path), so none of them may be
+            // cut off. The measure uses the same StringFormat as the draw, or the two disagree
+            // by a few pixels and the last word is clipped. The words themselves never change.
+            if (noWrap && rect.Width > 10.0f)
+            {
+                float fitDip = fontSizeDip;
+                float limit = Math.Max(8.0f, rect.Width - 6.0f);
+                for (int pass = 0; pass < 6; ++pass)
+                {
+                    float measured = MeasureLineWidth(text, font, sf);
+                    if (measured <= limit || measured < 1.0f) break;
+                    // Scale by the real ratio, not a fixed step: Cyrillic width per point is
+                    // not linear, so a few passes land on the size that fits.
+                    float next = fitDip * (limit / measured) * 0.98f;
+                    if (next >= fitDip - 0.15f || next < 5.5f) break;
+                    fitDip = next;
+                    // The shrink path may go below the normal 7.5 pt legibility floor, which
+                    // keeps the base size of every other label unchanged.
+                    font = PickFont(fitDip, 5.5f);
+                }
+            }
+
+            // A self-test needs to know when a single-line label does not fit its box.
+            if (TextFitProbe.Enabled && noWrap && rect.Width > 10.0f)
+            {
+                float measuredWidth = MeasureLineWidth(text, font, sf);
+                if (measuredWidth > rect.Width) TextFitProbe.Record(text, rect.Width, measuredWidth);
             }
 
             Color finalColor = ApplyOpacity(color);
@@ -1075,6 +1147,7 @@ namespace OpenPixel.Rendering
             float trackingDip, StringAlignment hAlign = StringAlignment.Center, bool mono = true)
         {
             if (_g == null || string.IsNullOrEmpty(text) || rect.Width <= 1 || rect.Height <= 1) return;
+            text = Localization.T(text);
             float scale = Math.Clamp(GlobalAppState.Instance.Settings.TextScale, 0.85f, 1.5f);
             // fontSizeDip is DIPs: at 96 DPI one DIP is one pixel, so convert through the
             // surface's real DPI. Without this, text renders 25% larger on a 125% display
@@ -1101,21 +1174,42 @@ namespace OpenPixel.Rendering
 
             StringFormat sf = StringFormat.GenericTypographic;
             float total = 0.0f;
-            // GenericTypographic trims trailing whitespace, so a space would
-            // measure as zero and collapse tracked text ('21JANUARY,2023.').
-            float spaceWidth = Math.Max(1.0f,
-                _g.MeasureString("i i", font, PointF.Empty, sf).Width -
-                2.0f * _g.MeasureString("i", font, PointF.Empty, sf).Width);
-            var widths = new float[text.Length];
-            for (int i = 0; i < text.Length; ++i)
+            float[] widths = new float[text.Length];
+            // Tracked text has no trimming of its own, so a label that is wider than its box
+            // was simply cut (a date, a short header). Measure, and step the size down until
+            // it fits, in every language.
+            for (int pass = 0; pass < 4; ++pass)
             {
-                float glyph = char.IsWhiteSpace(text[i])
-                    ? spaceWidth
-                    : _g.MeasureString(text[i].ToString(), font, PointF.Empty, sf).Width;
-                widths[i] = glyph + tracking;
-                total += widths[i];
+                // GenericTypographic trims trailing whitespace, so a space would
+                // measure as zero and collapse tracked text ('21JANUARY,2023.').
+                float spaceWidth = Math.Max(1.0f,
+                    _g.MeasureString("i i", font, PointF.Empty, sf).Width -
+                    2.0f * _g.MeasureString("i", font, PointF.Empty, sf).Width);
+                widths = new float[text.Length];
+                total = 0.0f;
+                for (int i = 0; i < text.Length; ++i)
+                {
+                    float glyph = char.IsWhiteSpace(text[i])
+                        ? spaceWidth
+                        : _g.MeasureString(text[i].ToString(), font, PointF.Empty, sf).Width;
+                    widths[i] = glyph + tracking;
+                    total += widths[i];
+                }
+                if (text.Length > 0) total -= tracking;
+                if (total <= rect.Width - 2.0f || rect.Width <= 10.0f || total < 1.0f) break;
+                float nextSize = Math.Max(5.0f, sz * (rect.Width - 2.0f) / total * 0.98f);
+                if (nextSize >= sz - 0.1f) break;
+                sz = nextSize;
+                fontKey = (FontIndex: activeFontIdx, Mono: mono, Size: MathF.Round(sz * 10.0f) / 10.0f, Bold: bold);
+                if (!_fontCache.TryGetValue(fontKey, out font))
+                {
+                    font = UiFonts.Get(fontKey.Size, bold, mono);
+                    _fontCache[fontKey] = font;
+                }
             }
-            if (text.Length > 0) total -= tracking;
+
+            if (TextFitProbe.Enabled && total > rect.Width + 0.5f)
+                TextFitProbe.Record(text, rect.Width, total);
 
             float x = rect.Left + (hAlign switch
             {
@@ -1134,7 +1228,17 @@ namespace OpenPixel.Rendering
             }
         }
 
+        public static double IconMs;
+
         public void DrawLucideIcon(string iconName, float cx, float cy, float sizeDip, Color color, float strokeWidth = 1.75f)
+        {
+            if (_g == null) return;
+            long iconStart = System.Diagnostics.Stopwatch.GetTimestamp();
+            try { DrawLucideIconCore(iconName, cx, cy, sizeDip, color, strokeWidth); }
+            finally { IconMs += System.Diagnostics.Stopwatch.GetElapsedTime(iconStart).TotalMilliseconds; }
+        }
+
+        private void DrawLucideIconCore(string iconName, float cx, float cy, float sizeDip, Color color, float strokeWidth = 1.75f)
         {
             if (_g == null) return;
             cx = SpringPresets.SnapDipToWholePixel(cx, _dpiScale);
@@ -1651,7 +1755,23 @@ namespace OpenPixel.Rendering
             }
         }
 
-        public void ClearHitRegions() => _hitRegions.Clear();
+        // The regions of the frame that was on screen before this one. A click that
+        // arrives while the layout is moving (the card grows, the tabs slide) can
+        // miss the new regions by a few pixels; it must still reach the icon the
+        // user aimed at, so the click falls back to what the user actually saw.
+        private readonly List<HitRegion> _hitRegionsPrev = new();
+
+        public void ClearHitRegions()
+        {
+            _hitRegionsPrev.Clear();
+            _hitRegionsPrev.AddRange(_hitRegions);
+            _hitRegions.Clear();
+        }
+
+        // Read-only view of the hit regions of the last presented frame. The
+        // --perf-test benchmark aims its clicks at these exact rectangles, so it
+        // clicks the icons the user sees, not a hard-coded guess.
+        public IReadOnlyList<HitRegion> HitRegions => _hitRegions;
 
         public bool SuppressHitRegions { get; set; }
 
@@ -1692,28 +1812,35 @@ namespace OpenPixel.Rendering
 
         public bool DispatchClick(float dipX, float dipY)
         {
-            for (int i = _hitRegions.Count - 1; i >= 0; --i)
+            if (DispatchClickIn(_hitRegions, dipX, dipY)) return true;
+            // One frame of grace: the children moved under the pointer between the
+            // paint and the click, so register it against what was on screen.
+            if (DispatchClickIn(_hitRegionsPrev, dipX, dipY)) return true;
+            _activeDragId = "";
+            return false;
+        }
+
+        private bool DispatchClickIn(List<HitRegion> regions, float dipX, float dipY)
+        {
+            for (int i = regions.Count - 1; i >= 0; --i)
             {
-                var hr = _hitRegions[i];
-                if (hr.Rect.Contains(dipX, dipY))
+                var hr = regions[i];
+                if (!hr.Rect.Contains(dipX, dipY)) continue;
+                if (hr.OnDrag != null)
                 {
-                    if (hr.OnDrag != null)
-                    {
-                        _activeDragId = hr.Id;
-                        float norm = hr.VerticalDrag
-                            ? Math.Clamp(1.0f - (dipY - hr.Rect.Top) / Math.Max(1.0f, hr.Rect.Height), 0.0f, 1.0f)
-                            : Math.Clamp((dipX - hr.Rect.Left) / Math.Max(1.0f, hr.Rect.Width), 0.0f, 1.0f);
-                        hr.OnDrag(norm);
-                        return true;
-                    }
-                    if (hr.OnClick != null)
-                    {
-                        hr.OnClick();
-                        return true;
-                    }
+                    _activeDragId = hr.Id;
+                    float norm = hr.VerticalDrag
+                        ? Math.Clamp(1.0f - (dipY - hr.Rect.Top) / Math.Max(1.0f, hr.Rect.Height), 0.0f, 1.0f)
+                        : Math.Clamp((dipX - hr.Rect.Left) / Math.Max(1.0f, hr.Rect.Width), 0.0f, 1.0f);
+                    hr.OnDrag(norm);
+                    return true;
+                }
+                if (hr.OnClick != null)
+                {
+                    hr.OnClick();
+                    return true;
                 }
             }
-            _activeDragId = "";
             return false;
         }
 
@@ -1780,14 +1907,25 @@ namespace OpenPixel.Rendering
         /// Releases the layered DIB surface and Skia glass caches when a window is hidden.
         /// BeginLayeredFrame transparently recreates them on the next Show/Render.
         /// </summary>
+        private long _lastSurfaceReleaseMs;
+
         public void TrimIdleMemory()
         {
             _skiaGlass.TrimIdleMemory();
+            // Releasing the surface throws away a large buffer that the next frame
+            // must build again, and the trimmer asked for it every four seconds.
+            // The buffers come back once a minute of quiet, not on every trim.
+            long now = Environment.TickCount64;
+            if (now - _lastSurfaceReleaseMs < 60000) return;
+            _lastSurfaceReleaseMs = now;
             ReleaseSurface();
         }
 
         public void Dispose()
         {
+            _copyGraphics?.Dispose();
+            _copyGraphics = null;
+            _copyGraphicsFor = null;
             _skiaGlass.Dispose();
             _shapePath.Dispose();
             _paintBrush.Dispose();
@@ -1929,6 +2067,62 @@ namespace OpenPixel.Rendering
                 Interlocked.Exchange(ref _highResTimerRefs, 0);
                 try { TimeEndPeriod(1); } catch { }
             }
+        }
+    }
+
+    // Records single-line strings that do not fit the box they were drawn into, so a
+    // self-test can prove that no translated label is cut off. Off unless a test asks.
+    // Records every string a surface draws, so a sweep can find text that stayed
+    // English in a language other than English.
+    public static class TextDrawnProbe
+    {
+        private static readonly object Sync = new();
+        private static readonly List<string> Hits = new();
+
+        public static bool Enabled { get; private set; }
+
+        public static void Begin()
+        {
+            lock (Sync) Hits.Clear();
+            Enabled = true;
+        }
+
+        public static List<string> End()
+        {
+            Enabled = false;
+            lock (Sync) return new List<string>(Hits);
+        }
+
+        internal static void Record(string text)
+        {
+            if (!Enabled || string.IsNullOrEmpty(text)) return;
+            lock (Sync) Hits.Add(text);
+        }
+    }
+
+    public static class TextFitProbe
+    {
+        private static readonly object Sync = new();
+        private static readonly List<(string Text, float Box, float Measured)> Hits = new();
+
+        public static bool Enabled { get; private set; }
+
+        public static void Begin()
+        {
+            lock (Sync) Hits.Clear();
+            Enabled = true;
+        }
+
+        public static List<(string Text, float Box, float Measured)> End()
+        {
+            Enabled = false;
+            lock (Sync) return new List<(string, float, float)>(Hits);
+        }
+
+        internal static void Record(string text, float box, float measured)
+        {
+            if (!Enabled || string.IsNullOrEmpty(text)) return;
+            lock (Sync) Hits.Add((text, box, measured));
         }
     }
 }

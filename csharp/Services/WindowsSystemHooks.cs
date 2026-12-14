@@ -44,10 +44,64 @@ namespace OpenPixel.Services
     // ========================================================================
     public static class WindowsSystemHooks
     {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct SYSTEM_POWER_STATUS
+        {
+            public byte ACLineStatus;
+            public byte BatteryFlag;
+            public byte BatteryLifePercent;
+            public byte SystemStatusFlag;
+            public int BatteryLifeTime;
+            public int BatteryFullLifeTime;
+        }
+
+        [DllImport("kernel32.dll")]
+        private static extern bool GetSystemPowerStatus(ref SYSTEM_POWER_STATUS status);
+
+        [DllImport("kernel32.dll")]
+        private static extern int GetCurrentThreadId();
+
+        public static int CurrentOsThreadId() => GetCurrentThreadId();
+
+        private static int _hasBatteryProbe = -1;
+
+        // A PC has a battery only when Windows reports one. A desktop answers "no system
+        // battery" on every read, so the battery widget and every battery percentage must
+        // stay off that machine. Probed once, then cached.
+        public static bool HasBattery
+        {
+            get
+            {
+                int cached = System.Threading.Volatile.Read(ref _hasBatteryProbe);
+                if (cached >= 0) return cached != 0;
+                bool has = false;
+                try
+                {
+                    PowerStatus ps = System.Windows.Forms.SystemInformation.PowerStatus;
+                    has = ps.BatteryChargeStatus != BatteryChargeStatus.NoSystemBattery ||
+                          (ps.BatteryLifePercent > 0.0f && ps.BatteryLifePercent <= 1.0f);
+                }
+                catch { }
+                if (!has)
+                {
+                    try
+                    {
+                        var raw = new SYSTEM_POWER_STATUS();
+                        // BatteryFlag 128 means the machine reports no system battery at all.
+                        if (GetSystemPowerStatus(ref raw) && (raw.BatteryFlag & 128) == 0 && raw.BatteryFlag != 0)
+                            has = true;
+                    }
+                    catch { }
+                }
+                System.Threading.Volatile.Write(ref _hasBatteryProbe, has ? 1 : 0);
+                return has;
+            }
+        }
         private static ulong _prevIdleTime;
         // While a real fullscreen app is running, shell overlays (Start menu, search,
         // taskbar flyouts) open above it without ending the slim notch state.
         private static IntPtr _fullscreenLatchHwnd = IntPtr.Zero;
+        private static IntPtr _lastGlassFgHwnd = IntPtr.Zero;
         private static bool _lastRealFgWasDesktop = true;
         private static long _lastMicActiveMs = 0;
         private static string _lastMicAppName = "";
@@ -159,6 +213,9 @@ namespace OpenPixel.Services
 
         public static void Initialize(GlobalAppState state)
         {
+            // Fixed hardware fact: set before the first frame so a desktop never flashes
+            // a battery widget or a battery percentage.
+            try { state.Telemetry.HasBattery = HasBattery; } catch { }
             _prevCapsState = Win32Layered.GetKeyState(0x14);   // VK_CAPITAL
             _prevNumState = Win32Layered.GetKeyState(0x90);    // VK_NUMLOCK
             _prevScrollState = Win32Layered.GetKeyState(0x91); // VK_SCROLL
@@ -709,8 +766,110 @@ namespace OpenPixel.Services
         [DllImport("user32.dll")]
         private static extern bool IsZoomed(IntPtr hWnd);
 
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(IntPtr hWnd);
+
+        private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetClassName(IntPtr hWnd, System.Text.StringBuilder lpClassName, int nMaxCount);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MonRect { public int left, top, right, bottom; }
+
+        [DllImport("user32.dll")]
+        private static extern bool GetWindowRect(IntPtr hWnd, out MonRect lpRect);
+
+        [DllImport("user32.dll")]
+        private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetWindowTextLength(IntPtr hWnd);
+
         [DllImport("dwmapi.dll")]
         private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
+
+        private static bool HasMaximizedWindowOnMonitor(Rectangle notchBounds, uint ownPid)
+        {
+            if (notchBounds.Width <= 0 || notchBounds.Height <= 0) return false;
+            bool found = false;
+            long notchArea = Math.Max(1L, (long)notchBounds.Width * notchBounds.Height);
+            try
+            {
+                EnumWindows((hWnd, _) =>
+                {
+                    if (hWnd == IntPtr.Zero || !IsWindowVisible(hWnd) || IsIconic(hWnd)) return true;
+                    GetWindowThreadProcessId(hWnd, out uint pid);
+                    if (pid == ownPid) return true;
+
+                    // Skip tool windows, non-activating overlays, click-through layers, and untitled frames
+                    int exStyle = GetWindowLong(hWnd, -20 /* GWL_EXSTYLE */);
+                    if ((exStyle & 0x00000080 /* WS_EX_TOOLWINDOW */) != 0) return true;
+                    if ((exStyle & 0x08000000 /* WS_EX_NOACTIVATE */) != 0) return true;
+                    if ((exStyle & 0x00000020 /* WS_EX_TRANSPARENT */) != 0) return true;
+                    if (GetWindowTextLength(hWnd) <= 0) return true;
+
+                    if (DwmGetWindowAttribute(hWnd, 14 /* DWMWA_CLOAKED */, out int cloaked, sizeof(int)) == 0 && cloaked != 0)
+                        return true;
+
+                    var clsSb = new System.Text.StringBuilder(128);
+                    GetClassName(hWnd, clsSb, clsSb.Capacity);
+                    string cls = clsSb.ToString();
+                    if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" ||
+                        cls == "Shell_SecondaryTrayWnd" || cls == "NotifyIconOverflowWindow" ||
+                        cls == "Windows.UI.Core.CoreWindow" || cls == "ForegroundStaging" ||
+                        cls == "Xaml_WindowedPopupClass" || cls == "TaskListThumbnailWnd" ||
+                        cls == "MultitaskingViewFrame" || cls == "tooltips_class32" || cls == "#32768")
+                        return true;
+
+                    if (!IsZoomed(hWnd)) return true;
+                    if (!GetWindowRect(hWnd, out MonRect rc)) return true;
+                    int w = rc.right - rc.left;
+                    int h = rc.bottom - rc.top;
+                    if (w < 200 || h < 120) return true;
+
+                    Rectangle overlap = Rectangle.Intersect(new Rectangle(rc.left, rc.top, w, h), notchBounds);
+                    long ovArea = (long)overlap.Width * overlap.Height;
+                    if (ovArea < (long)(notchArea * 0.50)) return true;
+
+                    bool touchesTop = rc.top <= notchBounds.Top + 48 && w >= (int)(notchBounds.Width * 0.70f);
+                    if (!touchesTop) return true;
+
+                    // Exclude OpenPlayer (live video wallpaper), OpenPixel, shell hosts, and wallpaper engines
+                    try
+                    {
+                        using var p = Process.GetProcessById((int)pid);
+                        string pn = p.ProcessName ?? "";
+                        if (pn.Equals("OpenPlayer", StringComparison.OrdinalIgnoreCase) ||
+                            pn.Equals("OpenPixel", StringComparison.OrdinalIgnoreCase) ||
+                            pn.Equals("SearchHost", StringComparison.OrdinalIgnoreCase) ||
+                            pn.Equals("StartMenuExperienceHost", StringComparison.OrdinalIgnoreCase) ||
+                            pn.Equals("ShellExperienceHost", StringComparison.OrdinalIgnoreCase) ||
+                            pn.Equals("TextInputHost", StringComparison.OrdinalIgnoreCase) ||
+                            pn.Equals("LockApp", StringComparison.OrdinalIgnoreCase) ||
+                            pn.Equals("wallpaper32", StringComparison.OrdinalIgnoreCase) ||
+                            pn.Equals("wallpaper64", StringComparison.OrdinalIgnoreCase) ||
+                            pn.Equals("Lively", StringComparison.OrdinalIgnoreCase) ||
+                            (pn.Equals("explorer", StringComparison.OrdinalIgnoreCase) && cls != "CabinetWClass" && cls != "ExploreWClass"))
+                        {
+                            return true;
+                        }
+                    }
+                    catch { }
+
+                    found = true;
+                    return false;
+                }, IntPtr.Zero);
+            }
+            catch { }
+            return found;
+        }
 
         public static void OpenNotificationTarget(NotificationItem n)
         {
@@ -1597,11 +1756,13 @@ namespace OpenPixel.Services
                     }
 
                     state.Media.DurationSec = durSec;
-                    // Smooth anti-jitter SMTC sync: never let stale Spotify SMTC polls yank PositionSec
-                    // backwards and make lyrics jump around. Hard-snap only on track change, pause, or real seek (>2.2s).
+                    // Smooth anti-jitter SMTC sync. A stale provider poll repeats its old
+                    // position; that must never pull the smooth clock backwards, or the
+                    // lyric highlight jumps to the next line and back. Only a provider
+                    // value lower than its own previous report is a real backward seek.
                     double prevPos = state.Media.PositionSec;
                     double deltaPos = posSec - prevPos;
-                    if (trackChanged || !isPlaying || prevPos <= 0.05 || Math.Abs(deltaPos) > 2.2)
+                    if (ShouldSnapMediaPosition(trackChanged, isPlaying, prevPos, posSec, _lastRawSmtcPos, state.Media.DurationSec))
                     {
                         state.Media.PositionSec = posSec;
                     }
@@ -1609,6 +1770,7 @@ namespace OpenPixel.Services
                     {
                         state.Media.PositionSec = prevPos + deltaPos * 0.35;
                     }
+                    _lastRawSmtcPos = posSec;
                     state.PlaySpring.SetTarget(isPlaying ? 100.0f : 0.0f, state.Settings.ReduceMotion);
 
                     if (newArt != null)
@@ -2097,6 +2259,47 @@ namespace OpenPixel.Services
             return list;
         }
 
+        private static double _lastRawSmtcPos = -1.0;
+        private static long _lastMediaClockAdvanceMs;
+
+        /// <summary>Marks that the high-frequency render loop advanced the song clock.</summary>
+        public static void NoteMediaClockAdvance()
+            => Interlocked.Exchange(ref _lastMediaClockAdvanceMs, Environment.TickCount64);
+
+        /// <summary>True when the render loop is paused and the 1 Hz fallback must advance the song clock.</summary>
+        public static bool MediaClockIsStale()
+            => Environment.TickCount64 - Interlocked.Read(ref _lastMediaClockAdvanceMs) > 900;
+
+        /// <summary>
+        /// The one place that advances the smooth playback clock. Called per frame
+        /// while rendering, or once per second when the render loop is paused.
+        /// </summary>
+        public static void AdvanceMediaClockLocked(GlobalAppState state, double seconds)
+        {
+            if (state == null || !state.Media.HasSession || !state.Media.IsPlaying) return;
+            state.Media.PositionSec += seconds;
+            if (state.Media.DurationSec > 0.1)
+            {
+                state.Media.PositionSec = Math.Min(state.Media.PositionSec, state.Media.DurationSec);
+            }
+            NoteMediaClockAdvance();
+            UpdateActiveLyricIndexLocked(state);
+        }
+
+        /// <summary>
+        /// True when a raw media-session position should replace the smooth clock.
+        /// A stale provider repeats its old value and must not pull the clock back;
+        /// only a raw value lower than the previous report is a real backward seek.
+        /// </summary>
+        public static bool ShouldSnapMediaPosition(bool trackChanged, bool isPlaying, double previousPos,
+            double rawPos, double lastRawPos, double durationSec)
+        {
+            if (trackChanged || !isPlaying || previousPos <= 0.05) return true;
+            bool providerWentBack = lastRawPos >= 0.0 && rawPos < lastRawPos - 0.75;
+            bool loopWrap = durationSec > 0.1 && rawPos < 1.0 && previousPos > durationSec - 3.0;
+            return providerWentBack || loopWrap || rawPos - previousPos > 2.2;
+        }
+
         public static void UpdateActiveLyricIndexLocked(GlobalAppState state)
         {
             var lyrics = state.Media.Lyrics;
@@ -2235,6 +2438,11 @@ namespace OpenPixel.Services
             public string LastUserPromptPreview = "";
             public bool SawActiveTurn = false;
             public bool BaselineSet = false;
+            public string PendingReplyKey = "";
+            public long PendingReplyLength = -1;
+            public long PendingReplySinceMs = 0;
+            public bool PendingAwaitingInput = false;
+            public bool PendingStopped = false;
         }
 
         private static readonly Dictionary<string, TranscriptTracker> _transcriptTrackers = new(StringComparer.OrdinalIgnoreCase);
@@ -2438,8 +2646,29 @@ namespace OpenPixel.Services
                         status.Equals("DONE", StringComparison.OrdinalIgnoreCase) &&
                         !hasToolCalls)
                     {
-                        isFinalReply = true;
-                        replyKey = "ag:" + stepIdx;
+                        // Only treat as a real final reply if the step actually emitted visible
+                        // user-facing response text (not a thinking-only / intermediate planner step!).
+                        bool hasVisibleReply = false;
+                        foreach (string field in new[] { "response", "text", "content", "message", "final_response" })
+                        {
+                            if (root.TryGetProperty(field, out var repProp) &&
+                                repProp.ValueKind == System.Text.Json.JsonValueKind.String &&
+                                !string.IsNullOrWhiteSpace(repProp.GetString()))
+                            {
+                                hasVisibleReply = true;
+                                break;
+                            }
+                        }
+                        if (hasVisibleReply)
+                        {
+                            isFinalReply = true;
+                            replyKey = "ag:" + stepIdx;
+                        }
+                        else
+                        {
+                            // Thinking-only step with no visible message yet -> still working!
+                            isWorkingStep = true;
+                        }
                         return;
                     }
                     return;
@@ -2500,8 +2729,19 @@ namespace OpenPixel.Services
             catch { }
         }
 
+        // Walking every transcript folder of every coding tool costs seconds of disk
+        // work, and it ran whenever the island was open. Twice a minute is enough
+        // for a badge, and a frozen run does not read the disk at all.
+        private static long _lastTranscriptPollMs;
+        private const int TranscriptScanBudget = 1500;
+
         private static void PollAgentTranscripts(GlobalAppState state, string userProf, long nowMs)
         {
+            if (IslandMainForm.FreezeMode) return;
+            long nowTick = Environment.TickCount64;
+            if (nowTick - _lastTranscriptPollMs < 30000) return;
+            _lastTranscriptPollMs = nowTick;
+            int scanned = 0;
             // Real turn-completion tracking for Antigravity, Claude Code, Codex, and Gemini CLI via live JSONL logs.
             // Strictly inspects the actual final JSONL step so it NEVER fires while the AI is still thinking/calling tools,
             // NEVER fires when simply opening a chat, and fires ONCE per finished reply (never repeats).
@@ -2525,6 +2765,7 @@ namespace OpenPixel.Services
 
                     foreach (string f in Directory.EnumerateFiles(root, pattern, SearchOption.AllDirectories))
                     {
+                        if (++scanned > TranscriptScanBudget) break;
                         try
                         {
                             var fi = new FileInfo(f);
@@ -2571,7 +2812,47 @@ namespace OpenPixel.Services
                         continue;
                     }
 
-                    if (newestLen <= tr.LastLength) continue;
+                    // If a final reply was previously seen and has now settled for 3.5s without new activity, fire ONCE!
+                    if (newestLen <= tr.LastLength)
+                    {
+                        if (!string.IsNullOrEmpty(tr.PendingReplyKey) && tr.SawActiveTurn &&
+                            (nowMs - tr.PendingReplySinceMs) >= 3500)
+                        {
+                            bool pStop = tr.PendingStopped;
+                            bool pWait = tr.PendingAwaitingInput;
+                            tr.SawActiveTurn = false;
+                            tr.LastNotifiedLength = tr.PendingReplyLength;
+                            tr.LastNotifiedKey = tr.PendingReplyKey;
+                            tr.PendingReplyKey = "";
+                            tr.PendingReplySinceMs = 0;
+
+                            if (pStop)
+                            {
+                                string promptSub = ExtractLatestUserPromptPreview(newestPath, label);
+                                if (string.IsNullOrEmpty(promptSub)) promptSub = "Stopped unexpectedly";
+                                UpsertAgentSessionInternal(state, label, promptSub, "Stopped", 0, false, false,
+                                    source: "file", processId: 0, filePath: newestPath, workspace: label, suppressNotify: true);
+                                TriggerAgentAlert(state, label, $"{label} stopped", promptSub, AgentStoppedColor);
+                            }
+                            else if (pWait)
+                            {
+                                string promptSub = ExtractLatestUserPromptPreview(newestPath, label);
+                                if (string.IsNullOrEmpty(promptSub)) promptSub = "Awaiting your input";
+                                UpsertAgentSessionInternal(state, label, promptSub, "Needs input", 90, true, true,
+                                    source: "file", processId: 0, filePath: newestPath, workspace: label, suppressNotify: true);
+                                TriggerAgentAlert(state, label, $"{label} needs input", promptSub, AgentNeedsInputColor);
+                            }
+                            else
+                            {
+                                string promptSub = ExtractLatestUserPromptPreview(newestPath, label);
+                                if (string.IsNullOrEmpty(promptSub)) promptSub = "Ready for your reply";
+                                UpsertAgentSessionInternal(state, label, promptSub, "Done", 100, true, false,
+                                    source: "file", processId: 0, filePath: newestPath, workspace: label, suppressNotify: true);
+                                TriggerAgentAlert(state, label, $"{label} finished", promptSub, AgentFinishedColor);
+                            }
+                        }
+                        continue;
+                    }
                     tr.LastLength = newestLen;
 
                     string tailLine = ReadLastNonEmptyJsonLine(newestPath);
@@ -2580,6 +2861,9 @@ namespace OpenPixel.Services
                     if (isWorking)
                     {
                         tr.SawActiveTurn = true;
+                        // Cancel any pending done alert because the agent kept working/thinking!
+                        tr.PendingReplyKey = "";
+                        tr.PendingReplySinceMs = 0;
                         UpsertAgentSessionInternal(state, label, "Working on your request…", "Working", 65, false, false,
                             source: "file", processId: 0, filePath: newestPath, workspace: label);
                     }
@@ -2587,35 +2871,12 @@ namespace OpenPixel.Services
                              newestLen != tr.LastNotifiedLength &&
                              (string.IsNullOrEmpty(replyKey) || !string.Equals(replyKey, tr.LastNotifiedKey, StringComparison.Ordinal)))
                     {
-                        // Remind strictly ONCE for this finished/waiting/stopped turn, then disarm until a brand-new working turn occurs!
-                        tr.SawActiveTurn = false;
-                        tr.LastNotifiedLength = newestLen;
-                        tr.LastNotifiedKey = replyKey;
-
-                        if (isStopped)
-                        {
-                            string promptSub = ExtractLatestUserPromptPreview(newestPath, label);
-                            if (string.IsNullOrEmpty(promptSub)) promptSub = "Stopped unexpectedly";
-                            UpsertAgentSessionInternal(state, label, promptSub, "Stopped", 0, false, false,
-                                source: "file", processId: 0, filePath: newestPath, workspace: label, suppressNotify: true);
-                            TriggerAgentAlert(state, label, $"{label} stopped", promptSub, AgentStoppedColor);
-                        }
-                        else if (isAwaitingInput)
-                        {
-                            string promptSub = ExtractLatestUserPromptPreview(newestPath, label);
-                            if (string.IsNullOrEmpty(promptSub)) promptSub = "Awaiting your input";
-                            UpsertAgentSessionInternal(state, label, promptSub, "Needs input", 90, true, true,
-                                source: "file", processId: 0, filePath: newestPath, workspace: label, suppressNotify: true);
-                            TriggerAgentAlert(state, label, $"{label} needs input", promptSub, AgentNeedsInputColor);
-                        }
-                        else
-                        {
-                            string promptSub = ExtractLatestUserPromptPreview(newestPath, label);
-                            if (string.IsNullOrEmpty(promptSub)) promptSub = "Ready for your reply";
-                            UpsertAgentSessionInternal(state, label, promptSub, "Done", 100, true, false,
-                                source: "file", processId: 0, filePath: newestPath, workspace: label, suppressNotify: true);
-                            TriggerAgentAlert(state, label, $"{label} finished", promptSub, AgentFinishedColor);
-                        }
+                        // Stage the completion and wait 3.5s to ensure the agent isn't mid-thought or starting another tool step.
+                        tr.PendingReplyKey = string.IsNullOrEmpty(replyKey) ? (label + ":" + newestLen) : replyKey;
+                        tr.PendingReplyLength = newestLen;
+                        tr.PendingReplySinceMs = nowMs;
+                        tr.PendingAwaitingInput = isAwaitingInput;
+                        tr.PendingStopped = isStopped;
                     }
                 }
                 catch { }
@@ -2640,6 +2901,21 @@ namespace OpenPixel.Services
                     Interlocked.Exchange(ref _pollAgentsRunning, 0);
                 }
             });
+        }
+
+        /// <summary>
+        /// Waits until the background agent poll started by <see cref="PollCodingAgents"/> has
+        /// finished, so callers that read state.Agents straight after a poll see its result.
+        /// </summary>
+        public static bool WaitForAgentPoll(int timeoutMs = 8000)
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            while (Volatile.Read(ref _pollAgentsRunning) != 0)
+            {
+                if (sw.ElapsedMilliseconds > timeoutMs) return false;
+                Thread.Sleep(10);
+            }
+            return true;
         }
 
         private static void PollCodingAgentsCore(GlobalAppState state)
@@ -2825,24 +3101,14 @@ namespace OpenPixel.Services
                                 wasWorking = prevAg != null && prevAg.Status.Equals("Working", StringComparison.OrdinalIgnoreCase);
                                 priorNeedsInput = prevAg != null && prevAg.NeedsInput;
                             }
-                            // Only a sustained turn counts as "finished". A freshly opened
-                            // CLI at an empty prompt or an idle chat window has no work behind it.
-                            bool realWorkDone = busyForLabelMs >= AgentMeaningfulWorkMs;
-                            bool finishedNow = !latch.Disarmed && wasWorking && !processWorking && realWorkDone &&
-                                               !string.IsNullOrWhiteSpace(chosenStep) &&
-                                               !chosenStep.Equals("Session open (idle)", StringComparison.OrdinalIgnoreCase);
-                            bool needsInputNow = !processWorking && (finishedNow || priorNeedsInput);
-                            bool suppressBecauseDisarmed = latch.Disarmed || !finishedNow;
-                            if (finishedNow)
-                            {
-                                latch.Disarmed = true;
-                                latch.LastInputTickAtNotify = curInputTick;
-                            }
+                            // Never fire false "finished" toasts purely from a process-CPU dip (e.g. FreeBuff
+                            // sitting at 0% CPU while waiting on an LLM to finish thinking!). Only real transcript
+                            // or explicit status.json updates trigger completion popups.
                             UpsertAgentSessionInternal(state, label, chosenStep,
-                                processWorking ? "Working" : (needsInputNow ? "Needs input" : "Idle"),
-                                -1, false, needsInputNow,
+                                processWorking ? "Working" : "Idle",
+                                -1, false, false,
                                 source: "process", processId: chosenPid, filePath: "", workspace: "Local PC",
-                                suppressNotify: suppressBecauseDisarmed);
+                                suppressNotify: true);
                         }
                     }
                 }
@@ -3223,9 +3489,67 @@ namespace OpenPixel.Services
             "escapefromtarkov.exe", "warframe.x64.exe", "pubg.exe", "tslgame.exe"
         };
 
+        // Strict game decision. True only for a known game exe (built-in list, the
+        // user's allow list, Minecraft under javaw) or for a real fullscreen
+        // exclusive 3D surface that covers the whole monitor. When the app is not
+        // a known game and Windows does not report exclusive D3D fullscreen, the
+        // answer is "no game". A browser, Explorer, a chat app or Office therefore
+        // never counts, and neither does an app the user marked "not a game".
+        public static bool DecideFullscreenGame(
+            GlobalAppState state, string exeName, IntPtr hwnd,
+            bool exclusiveD3dFullscreen, bool coversFullMonitor, bool zoomed)
+        {
+            if (IsGameBlocked(state, exeName)) return false;
+            if (IsKnownNonGameDesktopApp(exeName)) return false;
+            // A known game exe is a game in any window state.
+            if (IsKnownGameWindow(state, exeName, hwnd)) return true;
+            // An unknown app counts only as real fullscreen exclusive 3D.
+            return exclusiveD3dFullscreen && coversFullMonitor && !zoomed;
+        }
+
+        // True when the user marked this app as "not a game".
+        public static bool IsGameBlocked(GlobalAppState state, string appName)
+        {
+            if (state == null || string.IsNullOrWhiteSpace(appName)) return false;
+            string exe = Path.GetFileName(appName.Trim());
+            lock (state.SyncRoot)
+            {
+                var rules = state.Settings.GameRulesBlockList;
+                if (rules == null) return false;
+                foreach (string rule in rules)
+                {
+                    if (string.IsNullOrWhiteSpace(rule)) continue;
+                    if (string.Equals(Path.GetFileName(rule.Trim()), exe, StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        // The app that has focus now, as "<name>.exe". The settings action uses it
+        // to mark the app in front as "not a game".
+        public static string GetForegroundExeName()
+        {
+            IntPtr hwnd = Win32Layered.GetForegroundWindow();
+            if (hwnd == IntPtr.Zero) return "";
+            Win32Layered.GetWindowThreadProcessId(hwnd, out uint pid);
+            if (pid == 0) return "";
+            try
+            {
+                using var proc = Process.GetProcessById((int)pid);
+                return proc.ProcessName + ".exe";
+            }
+            catch { return ""; }
+        }
+
         public static bool IsKnownGameWindow(GlobalAppState state, string exeName, IntPtr hwnd)
         {
-            if (IsGameAllowlisted(state, exeName)) return true;
+            if (IsGameBlocked(state, exeName)) return false;
+            // A Java app is only a game when its title names a game launcher, because
+            // the default allow list names javaw.exe for Minecraft.
+            if (IsGameAllowlisted(state, exeName) &&
+                !Path.GetFileName(exeName.Trim()).Equals("javaw.exe", StringComparison.OrdinalIgnoreCase) &&
+                !Path.GetFileName(exeName.Trim()).Equals("java.exe", StringComparison.OrdinalIgnoreCase)) return true;
             if (string.IsNullOrWhiteSpace(exeName)) return false;
             string exe = Path.GetFileName(exeName.Trim());
             if (BuiltInGameExes.Contains(exe)) return true;
@@ -3461,8 +3785,66 @@ namespace OpenPixel.Services
             try { GetComInterfaceDelegate<ReleaseDelegate>(obj, 2)(obj); } catch { }
         }
 
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool SetWindowDisplayAffinity(IntPtr hwnd, uint affinity);
+
+        // WDA_EXCLUDEFROMCAPTURE (Windows 10 2004 and later): the window is left
+        // out of every screen copy, so the glass can read the real desktop without
+        // seeing the island itself.
+        private const uint WDA_EXCLUDEFROMCAPTURE = 0x00000011;
+
+        public static bool ExcludeFromCapture(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return false;
+            try
+            {
+                if (!SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)) return false;
+                SkiaLiquidGlass.CaptureExclusionOk = true;
+                return true;
+            }
+            catch { return false; }
+        }
+
+        /// <summary>
+        /// Hides every window of this app from screen capture, then switches the
+        /// backdrop to a single copy of the screen. If the OS refuses, the backdrop
+        /// keeps the per-window pictures, which already skip our own windows.
+        /// </summary>
+        public static void ExcludeOwnWindowsFromCapture()
+        {
+            try
+            {
+                foreach (System.Windows.Forms.Form form in System.Windows.Forms.Application.OpenForms)
+                {
+                    try
+                    {
+                        if (form != null && form.IsHandleCreated) ExcludeFromCapture(form.Handle);
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+            // Never enable desktop BitBlt ScreenCopy for the notch: Windows does not reliably exclude
+            // layered windows from BitBlt, which caused the notch to capture and re-blur itself
+            // (runaway lighting feedback loop + ghosting outgoing tabs like Music -> Browser).
+            SkiaLiquidGlass.ScreenCopyEnabled = false;
+        }
+
+        // Which parts of the sensor tick are on screen right now. A part that is
+        // not on screen is not measured: the audio meter, the network counters and
+        // the privacy dots are the expensive parts, and none of them is visible on
+        // a still island.
+        public static bool WantMicMeter;
+        public static bool WantNetwork;
+        public static bool WantCapabilityProbe;
+        public static long PowerReadCount, CapabilityProbeCount, NetReadCount, MicMeterCount;
+        private static long _lastPowerReadMs;
+        private static bool _powerCacheValid;
+        private static System.Windows.Forms.PowerStatus _powerCache;
+
         public static void Tick10HzTelemetryAndSensors(GlobalAppState state)
         {
+            IslandMainForm.TagJobThread("telemetry");
             long nowMs = ConfigManager.GetTickMs();
 
             // Keep audio baseline & quick toggles in sync even if callbacks miss
@@ -3586,15 +3968,24 @@ namespace OpenPixel.Services
                 catch { }
             }
 
-            var pwr = SystemInformation.PowerStatus;
+            // Power status is a device read that changes about once a minute. Asking
+            // for it twice a second costs a device call for nothing.
+            if (!_powerCacheValid || nowMs - _lastPowerReadMs >= 60000)
+            {
+                try { _powerCache = SystemInformation.PowerStatus; _powerCacheValid = true; } catch { }
+                _lastPowerReadMs = nowMs;
+                ++PowerReadCount;
+            }
+            var pwr = _powerCache;
 
             // 4. Real Network Throughput
             float downKbps = state.Telemetry.NetDownKbps;
             float upKbps = state.Telemetry.NetUpKbps;
-            if (nowMs - _prevNetTickMs >= 1000)
+            if (WantNetwork && nowMs - _prevNetTickMs >= 1000)
             {
                 try
                 {
+                    ++NetReadCount;
                     long inTotal = 0, outTotal = 0;
                     foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
                     {
@@ -3634,9 +4025,17 @@ namespace OpenPixel.Services
             string fgExe = "";
             uint fgPid = 0;
             IntPtr fgWnd = Win32Layered.GetForegroundWindow();
+            if (fgWnd != _lastGlassFgHwnd)
+            {
+                // A different app is in front: the glass must follow it at once.
+                _lastGlassFgHwnd = fgWnd;
+                lock (state.SyncRoot) state.GlassDirty = true;
+            }
 
             Screen[] allScreens = Screen.AllScreens;
-            int monIdx = state.Settings.MonitorIndex;
+            int monIdx = (state.Settings.FollowActiveMonitor && state.ActiveFollowMonitorIndex >= 0)
+                ? state.ActiveFollowMonitorIndex
+                : state.Settings.MonitorIndex;
             Screen notchScreen = (allScreens != null && allScreens.Length > 0)
                 ? allScreens[Math.Clamp(monIdx, 0, allScreens.Length - 1)]
                 : Screen.PrimaryScreen;
@@ -3768,10 +4167,11 @@ namespace OpenPixel.Services
                         // Fullscreen alone is NOT a game: Files, browsers, chat, media players and
                         // editors also cover the whole monitor when maximized with a hidden taskbar.
                         // Known games (including windowed-maximized Minecraft!) always activate Game Mode.
-                        bool knownGame = IsKnownGameWindow(state, fgExe, fgWnd);
-                        bool knownNonGame = !knownGame && IsKnownNonGameDesktopApp(fgExe);
+                        // Strict game rule: a known game exe, or a real exclusive 3D
+                        // surface. See DecideFullscreenGame.
+                        bool knownNonGame = IsKnownNonGameDesktopApp(fgExe) || IsGameBlocked(state, fgExe);
                         bool fullscreenShape = qunsD3dFullscreen || (coversFullMonitor && !zoomed);
-                        if (!knownNonGame && (knownGame ? (qunsD3dFullscreen || coversFullMonitor || zoomed) : fullscreenShape))
+                        if (!knownNonGame && DecideFullscreenGame(state, fgExe, fgWnd, qunsD3dFullscreen, coversFullMonitor, zoomed))
                         {
                             isFullscreen = true;
                         }
@@ -3796,6 +4196,13 @@ namespace OpenPixel.Services
             else
             {
                 lock (state.SyncRoot) state.IsAnyFullscreenApp = false;
+            }
+
+            // If foreground is on another monitor, or is Start Menu / Search / Windows Taskbar / OpenPixel Taskbar,
+            // preserve auto-hide whenever a visible maximized app is still covering the notch's monitor!
+            if (!isForegroundMaximized && !desktopForeground)
+            {
+                isForegroundMaximized = HasMaximizedWindowOnMonitor(notchBounds, (uint)Environment.ProcessId);
             }
 
             // 5b. Fullscreen latch: only hold while a shell flyout/Start menu is briefly above
@@ -3861,17 +4268,29 @@ namespace OpenPixel.Services
                 fpsAvail = false;
             }
 
-            // 6. Privacy Sensor Dots (Win32 NonPackaged + UWP Packaged across Mic, Camera, Screen Capture)
-            string micApp = QueryActiveCapabilityApp(state, "microphone");
-            string camApp = QueryActiveCapabilityApp(state, "webcam");
-            string scrApp = QueryActiveCapabilityApp(state, "graphicsCaptureWithoutBorder");
-            if (string.IsNullOrEmpty(scrApp)) scrApp = QueryActiveCapabilityApp(state, "graphicsCaptureProgrammatic");
-
-            // 7. Real Mic Peak Level via CoreAudio IAudioMeterInformation
-            float micPeak = 0.0f;
-            if (!state.GlobalMicMuted)
+            // 6. Privacy Sensor Dots (Win32 NonPackaged + UWP Packaged across Mic, Camera,
+            // Screen Capture). These are WinRT capability queries; they only run while a
+            // surface that draws the dots is open.
+            string micApp = state.Sensors.MicAppName;
+            string camApp = state.Sensors.CamAppName;
+            string scrApp = state.Sensors.ScreenAppName;
+            if (WantCapabilityProbe)
             {
-                micPeak = CoreAudioInterop.TryGetCapturePeakLevel();
+                ++CapabilityProbeCount;
+                micApp = QueryActiveCapabilityApp(state, "microphone");
+                camApp = QueryActiveCapabilityApp(state, "webcam");
+                scrApp = QueryActiveCapabilityApp(state, "graphicsCaptureWithoutBorder");
+                if (string.IsNullOrEmpty(scrApp)) scrApp = QueryActiveCapabilityApp(state, "graphicsCaptureProgrammatic");
+            }
+
+            // 7. Real Mic Peak Level via CoreAudio IAudioMeterInformation. Reading the
+            // capture endpoint keeps the audio engine awake, so it is read only while a
+            // level meter is on screen.
+            float micPeak = state.MicPeakLevel;
+            if (WantMicMeter)
+            {
+                ++MicMeterCount;
+                micPeak = state.GlobalMicMuted ? 0.0f : CoreAudioInterop.TryGetCapturePeakLevel();
             }
 
             lock (state.SyncRoot)
@@ -3892,7 +4311,7 @@ namespace OpenPixel.Services
                 int battPct = Math.Clamp((int)MathF.Round(pwr.BatteryLifePercent * 100.0f), 0, 100);
                 bool nowCharging = pwr.PowerLineStatus == PowerLineStatus.Online;
                 state.Telemetry.BatteryPercent = battPct;
-                state.Telemetry.HasBattery = pwr.BatteryChargeStatus != BatteryChargeStatus.NoSystemBattery;
+                state.Telemetry.HasBattery = HasBattery;
                 state.Telemetry.IsCharging = nowCharging;
                 _chargingBaselineInitialized = true;
                 if (hadBatteryBaseline && state.Telemetry.HasBattery && !prevCharging && nowCharging)
@@ -3954,6 +4373,7 @@ namespace OpenPixel.Services
                     state.Sensors.MicActive = false;
                     state.Sensors.MicCallStartMs = 0;
                     state.Sensors.MicAppName = "";
+                    state.MicPillDismissedForCall = false;
                     _lastMicAppName = "";
                     _lastMicActiveMs = 0;
                 }
@@ -4517,14 +4937,13 @@ namespace OpenPixel.Services
                 // Advance unknown-duration SMTC elapsed position smoothly between SMTC events
                 // PositionSec is now smoothly advanced at 60-120fps on the animation tick;
                 // only advance here as a 1Hz fallback when the animation timer is paused.
-                if (state.Media.HasSession && state.Media.IsPlaying && !state.IslandOpen && !state.Settings.ShowLyricsOnRestingNotch)
+                if (state.Media.HasSession && state.Media.IsPlaying && !state.IslandOpen &&
+                    !state.Settings.ShowLyricsOnRestingNotch && MediaClockIsStale())
                 {
-                    state.Media.PositionSec += 1.0;
-                    if (state.Media.DurationSec > 0.1)
-                    {
-                        state.Media.PositionSec = Math.Min(state.Media.PositionSec, state.Media.DurationSec);
-                    }
-                    UpdateActiveLyricIndexLocked(state);
+                    // Only a fallback: never add a second clock while the 60-120fps
+                    // render loop is already advancing PositionSec, or lyrics run 2x
+                    // ahead and snap backwards on every provider poll.
+                    AdvanceMediaClockLocked(state, 1.0);
                 }
 
                 // Focus timer countdown
@@ -4954,46 +5373,144 @@ namespace OpenPixel.Services
             return added;
         }
 
-        public static void StartShelfDragOut(Control source, GlobalAppState state)
+        // ---- Drag OUT of the shelf ------------------------------------------
+        // DoDragDrop runs a nested message loop, so the island keeps taking paint
+        // and timer messages while the file is carried to a folder. Two rules keep
+        // that loop safe:
+        //   1. the drag starts from a posted message, never inside the mouse
+        //      handler, so a pointer event is not held for the whole drag;
+        //   2. while the drag is in flight no frame asks the window under the
+        //      pointer (usually Explorer, the drop target) for a picture.
+        // Without rule 2 the frame and the drop wait on each other. The island
+        // froze, went black, and Windows drew its "not responding" box around it.
+        public static volatile bool IsShelfDragActive;
+        public static long ShelfDragStarts;
+        public static long ShelfDragLastMs;
+
+        public static string[] CollectShelfDragPaths(GlobalAppState state)
         {
-            if (source == null || state == null) return;
-            string[] paths;
+            if (state == null) return Array.Empty<string>();
             lock (state.SyncRoot)
             {
                 var selected = state.ShelfFiles.FindAll(f => f.Selected && (File.Exists(f.FullPath) || Directory.Exists(f.FullPath)));
                 if (selected.Count == 0)
                     selected = state.ShelfFiles.FindAll(f => File.Exists(f.FullPath) || Directory.Exists(f.FullPath));
-                if (selected.Count == 0) return;
-                paths = new string[selected.Count];
+                if (selected.Count == 0) return Array.Empty<string>();
+                var paths = new string[selected.Count];
                 for (int i = 0; i < selected.Count; ++i) paths[i] = selected[i].FullPath;
+                return paths;
             }
+        }
+
+        public static void StartShelfDragOut(Control source, GlobalAppState state)
+        {
+            if (source == null || state == null) return;
+            string[] paths = CollectShelfDragPaths(state);
+            if (paths.Length == 0) return;
+            long t0 = Environment.TickCount64;
+            IsShelfDragActive = true;
+            Interlocked.Increment(ref ShelfDragStarts);
             try
             {
                 var data = new DataObject(DataFormats.FileDrop, paths);
                 source.DoDragDrop(data, DragDropEffects.Copy);
             }
             catch { }
+            finally
+            {
+                Volatile.Write(ref ShelfDragLastMs, Environment.TickCount64 - t0);
+                IsShelfDragActive = false;
+                // One fresh frame now that the drop target is free again.
+                try { RequestUiWake(); } catch { }
+            }
+        }
+
+        // Harness hooks (`--shelf-drag-test`): the drag session without a mouse.
+        internal static void TestShelfDragBegin()
+        {
+            IsShelfDragActive = true;
+            Interlocked.Increment(ref ShelfDragStarts);
+        }
+
+        internal static void TestShelfDragEnd()
+        {
+            IsShelfDragActive = false;
+            try { RequestUiWake(); } catch { }
+        }
+
+        // Copying shelf files used to run Clipboard.SetFileDropList on the UI
+        // thread with no time limit. When another app held the clipboard, the
+        // island froze with that call. The write now runs on one STA worker and
+        // the caller waits for the handoff for at most 60 ms.
+        private static readonly System.Collections.Concurrent.BlockingCollection<(string[] Paths, System.Threading.ManualResetEventSlim Done)> ShelfClipJobs = new();
+        private static Thread _shelfClipThread;
+        public static long ShelfClipboardWrites;
+        public static long ShelfClipboardFails;
+        public static long ShelfClipboardSlow;
+
+        private static void EnsureShelfClipboardWorker()
+        {
+            if (_shelfClipThread != null) return;
+            lock (ShelfClipJobs)
+            {
+                if (_shelfClipThread != null) return;
+                var worker = new Thread(() =>
+                {
+                    foreach (var job in ShelfClipJobs.GetConsumingEnumerable())
+                    {
+                        try
+                        {
+                            if (job.Paths != null && job.Paths.Length > 0)
+                            {
+                                var sc = new StringCollection();
+                                foreach (string p in job.Paths) sc.Add(p);
+                                SuppressNextClipboardUpdate();
+                                Clipboard.SetFileDropList(sc);
+                                Interlocked.Increment(ref ShelfClipboardWrites);
+                            }
+                        }
+                        catch { Interlocked.Increment(ref ShelfClipboardFails); }
+                        finally { try { job.Done?.Set(); } catch { } }
+                    }
+                }) { IsBackground = true, Name = "OpenPixelShelfClipboard" };
+                try { worker.SetApartmentState(ApartmentState.STA); } catch { }
+                worker.Start();
+                _shelfClipThread = worker;
+            }
         }
 
         public static bool CopyShelfSelectionToClipboard(GlobalAppState state)
         {
             if (state == null) return false;
-            var sc = new StringCollection();
-            lock (state.SyncRoot)
-            {
-                var selected = state.ShelfFiles.FindAll(f => f.Selected && (File.Exists(f.FullPath) || Directory.Exists(f.FullPath)));
-                if (selected.Count == 0)
-                    selected = state.ShelfFiles.FindAll(f => File.Exists(f.FullPath) || Directory.Exists(f.FullPath));
-                foreach (var f in selected) sc.Add(f.FullPath);
-            }
-            if (sc.Count == 0) return false;
+            string[] paths = CollectShelfDragPaths(state);
+            if (paths.Length == 0) return false;
+            var done = new ManualResetEventSlim(false);
             try
             {
-                SuppressNextClipboardUpdate();
-                Clipboard.SetFileDropList(sc);
+                EnsureShelfClipboardWorker();
+                ShelfClipJobs.Add((paths, done));
+                // Bounded: a clipboard held by another app costs one frame, never
+                // the whole app. The write finishes in the worker either way.
+                if (!done.Wait(60)) Interlocked.Increment(ref ShelfClipboardSlow);
                 return true;
             }
             catch { return false; }
+        }
+
+        // Harness hook (`--shelf-drag-test`): the handoff itself must be bounded.
+        // It queues a no-op job, so the test never overwrites the user's clipboard.
+        internal static long TestShelfCopyHandoffMs()
+        {
+            var done = new ManualResetEventSlim(false);
+            long t0 = Environment.TickCount64;
+            try
+            {
+                EnsureShelfClipboardWorker();
+                ShelfClipJobs.Add((Array.Empty<string>(), done));
+                done.Wait(60);
+            }
+            catch { }
+            return Environment.TickCount64 - t0;
         }
 
         // ====================================================================
@@ -6421,6 +6938,8 @@ namespace OpenPixel.Services
             {
                 var enumerator = GetOrCreateEnumerator();
                 if (enumerator == null) return "";
+                string fallbackApp = "";
+                string obsFallback = "";
                 int[] roles = { 2, 1, 0 }; // eCommunications, eMultimedia, eConsole
                 foreach (int role in roles)
                 {
@@ -6453,7 +6972,20 @@ namespace OpenPixel.Services
                                             if (string.IsNullOrWhiteSpace(pName)) continue;
                                             string exe = pName + ".exe";
                                             if (WindowsSystemHooks.IsSensorAppIgnored(state, exe)) continue;
-                                            return WindowsSystemHooks.FormatFriendlyAppName(pName, (int)pid);
+                                            string friendly = WindowsSystemHooks.FormatFriendlyAppName(pName, (int)pid);
+                                            if (WindowsSystemHooks.IsDiscordMicApp(friendly))
+                                                return friendly; // Discord always wins over background OBS sessions!
+                                            bool isObs = pName.Equals("obs64", StringComparison.OrdinalIgnoreCase) ||
+                                                         pName.Equals("obs32", StringComparison.OrdinalIgnoreCase) ||
+                                                         friendly.Equals("OBS Studio", StringComparison.OrdinalIgnoreCase);
+                                            if (isObs)
+                                            {
+                                                if (string.IsNullOrEmpty(obsFallback)) obsFallback = friendly;
+                                            }
+                                            else if (string.IsNullOrEmpty(fallbackApp))
+                                            {
+                                                fallbackApp = friendly;
+                                            }
                                         }
                                         catch { }
                                     }
@@ -6466,6 +6998,9 @@ namespace OpenPixel.Services
                     }
                     finally { Marshal.ReleaseComObject(dev); }
                 }
+                if (state != null && state.Discord.InVoice) return "Discord";
+                if (!string.IsNullOrEmpty(fallbackApp)) return fallbackApp;
+                return obsFallback;
             }
             catch { }
             return "";

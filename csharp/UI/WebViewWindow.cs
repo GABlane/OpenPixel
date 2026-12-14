@@ -169,7 +169,7 @@ namespace OpenPixel.UI
             button.FlatAppearance.MouseDownBackColor = Color.FromArgb(58, 255, 255, 255);
             button.Font = new Font("Segoe UI", 9.5f);
             button.Click += (_, _) => onClick();
-            new ToolTip().SetToolTip(button, tip);
+            new ToolTip().SetToolTip(button, Localization.T(tip));
             return button;
         }
 

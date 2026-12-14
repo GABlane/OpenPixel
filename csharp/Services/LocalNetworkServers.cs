@@ -1,7 +1,10 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.IO;
 using System.Net;
 using System.Net.NetworkInformation;
@@ -398,6 +401,32 @@ namespace OpenPixel.Services
                 }
             }
             catch { }
+        }
+
+        // Phones that are talking to this PC right now. The notch and every check
+        // read this one list, so "Live" cannot disagree with the phone app.
+        public static List<PairedDeckDevice> GetLivePairedDevices(GlobalAppState state, int maxAgeMs = 18_000)
+        {
+            var live = new List<PairedDeckDevice>();
+            if (state == null) return live;
+            long now = ConfigManager.GetTickMs();
+            lock (state.SyncRoot)
+            {
+                foreach (var dev in state.PairedDeckDevices)
+                {
+                    if (dev != null && dev.LastSeenMs > 0 && (now - dev.LastSeenMs) < maxAgeMs)
+                        live.Add(dev);
+                }
+            }
+            return live;
+        }
+
+        public static bool IsAnyPhoneLive(GlobalAppState state) => GetLivePairedDevices(state).Count > 0;
+
+        public static bool IsPhoneLive(GlobalAppState state, PairedDeckDevice dev, int maxAgeMs = 18_000)
+        {
+            if (dev == null || dev.LastSeenMs <= 0) return false;
+            return (ConfigManager.GetTickMs() - dev.LastSeenMs) < maxAgeMs;
         }
 
         public static void SavePairedDevices(GlobalAppState state)
@@ -2093,152 +2122,41 @@ namespace OpenPixel.Services
         [DllImport("user32.dll", SetLastError = true)]
         private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
 
-        private static void SendUnicodeTextInput(string text)
+        [DllImport("user32.dll")]
+        private static extern bool SetCursorPos(int x, int y);
+
+        // Recovered from the pre-checkout build: pointer and wheel input from the
+        // phone (second screen). Unknown types are refused, as before.
+        internal static bool InjectScreenPointer(string type, int x, int y)
         {
-            if (string.IsNullOrEmpty(text)) return;
-            var inputs = new List<INPUT>(text.Length * 2);
-            for (int i = 0; i < text.Length; ++i)
+            switch ((type ?? "").ToLowerInvariant())
             {
-                char ch = text[i];
-                if (ch == '\r')
-                {
-                    if (i + 1 < text.Length && text[i + 1] == '\n') i++;
-                    inputs.Add(new INPUT { type = INPUT_KEYBOARD, ki = new KEYBDINPUT { wVk = 0x0D } });
-                    inputs.Add(new INPUT { type = INPUT_KEYBOARD, ki = new KEYBDINPUT { wVk = 0x0D, dwFlags = KEYEVENTF_KEYUP } });
-                }
-                else if (ch == '\n')
-                {
-                    inputs.Add(new INPUT { type = INPUT_KEYBOARD, ki = new KEYBDINPUT { wVk = 0x0D } });
-                    inputs.Add(new INPUT { type = INPUT_KEYBOARD, ki = new KEYBDINPUT { wVk = 0x0D, dwFlags = KEYEVENTF_KEYUP } });
-                }
-                else if (ch == '\t')
-                {
-                    inputs.Add(new INPUT { type = INPUT_KEYBOARD, ki = new KEYBDINPUT { wVk = 0x09 } });
-                    inputs.Add(new INPUT { type = INPUT_KEYBOARD, ki = new KEYBDINPUT { wVk = 0x09, dwFlags = KEYEVENTF_KEYUP } });
-                }
-                else
-                {
-                    inputs.Add(new INPUT { type = INPUT_KEYBOARD, ki = new KEYBDINPUT { wVk = 0, wScan = ch, dwFlags = KEYEVENTF_UNICODE } });
-                    inputs.Add(new INPUT { type = INPUT_KEYBOARD, ki = new KEYBDINPUT { wVk = 0, wScan = ch, dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP } });
-                }
-            }
-            if (inputs.Count > 0)
-            {
-                try { SendInput((uint)inputs.Count, inputs.ToArray(), Marshal.SizeOf<INPUT>()); } catch { }
+                case "move":
+                    SetCursorPos(x, y);
+                    return true;
+                case "down":
+                    SetCursorPos(x, y);
+                    mouse_event(2u, 0, 0, 0, UIntPtr.Zero);   // LEFTDOWN
+                    return true;
+                case "up":
+                    SetCursorPos(x, y);
+                    mouse_event(4u, 0, 0, 0, UIntPtr.Zero);   // LEFTUP
+                    return true;
+                case "tap":
+                    SetCursorPos(x, y);
+                    mouse_event(2u, 0, 0, 0, UIntPtr.Zero);
+                    mouse_event(4u, 0, 0, 0, UIntPtr.Zero);
+                    return true;
+                default:
+                    return false;
             }
         }
 
-        private static Image _cachedArtRef;
-        private static string _cachedArtB64 = "";
-        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> _slotIconCache = new();
-
-        internal static string EncodeAlbumArtJpegBase64(Image img)
+        internal static void InjectScreenScroll(int ticks)
         {
-            if (img == null) { _cachedArtRef = null; _cachedArtB64 = ""; return ""; }
-            if (ReferenceEquals(_cachedArtRef, img)) return _cachedArtB64;
-            try
-            {
-                using var thumb = new Bitmap(160, 160);
-                using (var g = Graphics.FromImage(thumb))
-                {
-                    g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
-                    g.DrawImage(img, 0, 0, 160, 160);
-                }
-                using var ms = new MemoryStream();
-                thumb.Save(ms, System.Drawing.Imaging.ImageFormat.Jpeg);
-                _cachedArtB64 = Convert.ToBase64String(ms.ToArray());
-                _cachedArtRef = img;
-                return _cachedArtB64;
-            }
-            catch { return ""; }
+            if (ticks != 0)
+                mouse_event(2048u, 0, 0, ticks * 120, UIntPtr.Zero);   // WHEEL
         }
-
-        private static readonly Dictionary<string, string> _shelfThumbCache = new(StringComparer.OrdinalIgnoreCase);
-
-        internal static string EncodeShelfThumbJpegBase64(string fullPath)
-        {
-            if (string.IsNullOrWhiteSpace(fullPath)) return "";
-            lock (_shelfThumbCache)
-            {
-                if (_shelfThumbCache.TryGetValue(fullPath, out string cached)) return cached;
-            }
-            if (!File.Exists(fullPath)) return "";
-            try
-            {
-                using var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-                using var src = Image.FromStream(fs, useEmbeddedColorManagement: false, validateImageData: false);
-                using var thumb = new Bitmap(96, 96);
-                using (var g = Graphics.FromImage(thumb))
-                {
-                    g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
-                    float scale = Math.Max(96f / Math.Max(1, src.Width), 96f / Math.Max(1, src.Height));
-                    float dw = src.Width * scale;
-                    float dh = src.Height * scale;
-                    g.DrawImage(src, (96f - dw) * 0.5f, (96f - dh) * 0.5f, dw, dh);
-                }
-                using var ms = new MemoryStream();
-                thumb.Save(ms, System.Drawing.Imaging.ImageFormat.Jpeg);
-                string b64 = Convert.ToBase64String(ms.ToArray());
-                lock (_shelfThumbCache)
-                {
-                    if (_shelfThumbCache.Count > 32) _shelfThumbCache.Clear();
-                    _shelfThumbCache[fullPath] = b64;
-                }
-                return b64;
-            }
-            catch { return ""; }
-        }
-
-        internal static string EncodeSlotIconPngBase64(string iconPath)
-        {
-            if (string.IsNullOrWhiteSpace(iconPath) || !File.Exists(iconPath)) return "";
-            if (_slotIconCache.TryGetValue(iconPath, out string cached)) return cached;
-            try
-            {
-                using var src = Image.FromFile(iconPath);
-                using var thumb = new Bitmap(96, 96);
-                using (var g = Graphics.FromImage(thumb))
-                {
-                    g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
-                    g.Clear(Color.Transparent);
-                    g.DrawImage(src, 0, 0, 96, 96);
-                }
-                using var ms = new MemoryStream();
-                thumb.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
-                string b64 = Convert.ToBase64String(ms.ToArray());
-                _slotIconCache[iconPath] = b64;
-                return b64;
-            }
-            catch { return ""; }
-        }
-
-        private static void SendKeyChord(byte[] vks)
-        {
-            if (vks == null || vks.Length == 0) return;
-            try
-            {
-                var list = new List<INPUT>(vks.Length * 2);
-                for (int i = 0; i < vks.Length; ++i)
-                {
-                    ushort sc = (ushort)MapVirtualKeyW(vks[i], 0);
-                    uint ext = (vks[i] == 0x5B || vks[i] == 0x5C || vks[i] == 0x25 || vks[i] == 0x27) ? KEYEVENTF_EXTENDEDKEY : 0u;
-                    list.Add(new INPUT { type = INPUT_KEYBOARD, ki = new KEYBDINPUT { wVk = vks[i], wScan = sc, dwFlags = ext } });
-                }
-                for (int i = vks.Length - 1; i >= 0; --i)
-                {
-                    ushort sc = (ushort)MapVirtualKeyW(vks[i], 0);
-                    uint ext = (vks[i] == 0x5B || vks[i] == 0x5C || vks[i] == 0x25 || vks[i] == 0x27) ? KEYEVENTF_EXTENDEDKEY : 0u;
-                    list.Add(new INPUT { type = INPUT_KEYBOARD, ki = new KEYBDINPUT { wVk = vks[i], wScan = sc, dwFlags = ext | KEYEVENTF_KEYUP } });
-                }
-                SendInput((uint)list.Count, list.ToArray(), Marshal.SizeOf<INPUT>());
-            }
-            catch { }
-        }
-
-        private static void SendMouseFlag(uint flags) => mouse_event(flags, 0, 0, 0, UIntPtr.Zero);
-        private static void TapKey(byte vk) => SendKeyChord(new[] { vk });
-        private static void TapExtendedKey(byte vk) => SendKeyChord(new[] { vk });
-        private static void SendCtrlKey(byte vk) => SendKeyChord(new byte[] { 0x11, vk });
 
         [DllImport("user32.dll")]
         private static extern void mouse_event(uint dwFlags, int dx, int dy, int dwData, UIntPtr dwExtraInfo);
@@ -2250,6 +2168,303 @@ namespace OpenPixel.Services
         private static extern IntPtr SendMessageW(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
 
         [DllImport("kernel32.dll")]
-        private static extern uint SetThreadExecutionState(uint esFlags);
+        private static extern uint SetThreadExecutionState(uint esFlags);
+
+    internal static string EncodeAlbumArtJpegBase64(Image img)
+    {
+        if (img == null)
+        {
+            _cachedArtRef = null;
+            _cachedArtB64 = "";
+            return "";
+        }
+        if (_cachedArtRef == img)
+        {
+            return _cachedArtB64;
+        }
+        try
+        {
+            using Bitmap bitmap = new Bitmap(160, 160);
+            using (Graphics graphics = Graphics.FromImage(bitmap))
+            {
+                graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                graphics.DrawImage(img, 0, 0, 160, 160);
+            }
+            using MemoryStream memoryStream = new MemoryStream();
+            bitmap.Save(memoryStream, ImageFormat.Jpeg);
+            _cachedArtB64 = Convert.ToBase64String(memoryStream.ToArray());
+            _cachedArtRef = img;
+            return _cachedArtB64;
+        }
+        catch
+        {
+            return "";
+        }
+    }
+
+    internal static string EncodeShelfThumbJpegBase64(string fullPath)
+    {
+        if (string.IsNullOrWhiteSpace(fullPath))
+        {
+            return "";
+        }
+        lock (_shelfThumbCache)
+        {
+            if (_shelfThumbCache.TryGetValue(fullPath, out var value))
+            {
+                return value;
+            }
+        }
+        if (!File.Exists(fullPath))
+        {
+            return "";
+        }
+        try
+        {
+            using FileStream stream = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using Image image = Image.FromStream(stream, useEmbeddedColorManagement: false, validateImageData: false);
+            using Bitmap bitmap = new Bitmap(96, 96);
+            using (Graphics graphics = Graphics.FromImage(bitmap))
+            {
+                graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                float num = Math.Max(96f / (float)Math.Max(1, image.Width), 96f / (float)Math.Max(1, image.Height));
+                float num2 = (float)image.Width * num;
+                float num3 = (float)image.Height * num;
+                graphics.DrawImage(image, (96f - num2) * 0.5f, (96f - num3) * 0.5f, num2, num3);
+            }
+            using MemoryStream memoryStream = new MemoryStream();
+            bitmap.Save(memoryStream, ImageFormat.Jpeg);
+            string text = Convert.ToBase64String(memoryStream.ToArray());
+            lock (_shelfThumbCache)
+            {
+                if (_shelfThumbCache.Count > 32)
+                {
+                    _shelfThumbCache.Clear();
+                }
+                _shelfThumbCache[fullPath] = text;
+            }
+            return text;
+        }
+        catch
+        {
+            return "";
+        }
+    }
+
+    // The last album art as base64, so a phone that redraws the same cover
+    // does not re-encode a picture on every poll.
+    private static Image _cachedArtRef;
+    private static string _cachedArtB64 = "";
+    private static readonly ConcurrentDictionary<string, string> _slotIconCache = new ConcurrentDictionary<string, string>();
+    private static readonly Dictionary<string, string> _shelfThumbCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        internal static string EncodeSlotIconPngBase64(string iconPath)
+        {
+            if (string.IsNullOrWhiteSpace(iconPath) || !File.Exists(iconPath))
+            {
+                return "";
+            }
+            if (_slotIconCache.TryGetValue(iconPath, out var value))
+            {
+                return value;
+            }
+            try
+            {
+                using Image image = Image.FromFile(iconPath);
+                using Bitmap bitmap = new Bitmap(96, 96);
+                using (Graphics graphics = Graphics.FromImage(bitmap))
+                {
+                    graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    graphics.Clear(Color.Transparent);
+                    graphics.DrawImage(image, 0, 0, 96, 96);
+                }
+                using MemoryStream memoryStream = new MemoryStream();
+                bitmap.Save(memoryStream, ImageFormat.Png);
+                string text = Convert.ToBase64String(memoryStream.ToArray());
+                _slotIconCache[iconPath] = text;
+                return text;
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
+        private static void SendCtrlKey(byte vk)
+        {
+            SendKeyChord(new byte[2] { 17, vk });
+        }
+
+        private static void SendKeyChord(byte[] vks)
+        {
+            if (vks == null || vks.Length == 0)
+            {
+                return;
+            }
+            try
+            {
+                List<INPUT> list = new List<INPUT>(vks.Length * 2);
+                for (int i = 0; i < vks.Length; i++)
+                {
+                    ushort wScan = (ushort)MapVirtualKeyW(vks[i], 0u);
+                    uint dwFlags = ((vks[i] == 91 || vks[i] == 92 || vks[i] == 37 || vks[i] == 39) ? 1u : 0u);
+                    list.Add(new INPUT
+                    {
+                        type = 1u,
+                        ki = new KEYBDINPUT
+                        {
+                            wVk = vks[i],
+                            wScan = wScan,
+                            dwFlags = dwFlags
+                        }
+                    });
+                }
+                for (int num = vks.Length - 1; num >= 0; num--)
+                {
+                    ushort wScan2 = (ushort)MapVirtualKeyW(vks[num], 0u);
+                    uint num2 = ((vks[num] == 91 || vks[num] == 92 || vks[num] == 37 || vks[num] == 39) ? 1u : 0u);
+                    list.Add(new INPUT
+                    {
+                        type = 1u,
+                        ki = new KEYBDINPUT
+                        {
+                            wVk = vks[num],
+                            wScan = wScan2,
+                            dwFlags = (num2 | 2)
+                        }
+                    });
+                }
+                SendInput((uint)list.Count, list.ToArray(), Marshal.SizeOf<INPUT>());
+            }
+            catch
+            {
+            }
+        }
+
+        private static void SendMouseFlag(uint flags)
+        {
+            mouse_event(flags, 0, 0, 0, UIntPtr.Zero);
+        }
+
+        internal static void SendUnicodeTextInput(string text)
+        {
+            if (string.IsNullOrEmpty(text))
+            {
+                return;
+            }
+            List<INPUT> list = new List<INPUT>(text.Length * 2);
+            for (int i = 0; i < text.Length; i++)
+            {
+                char c = text[i];
+                switch (c)
+                {
+                case '\r':
+                    if (i + 1 < text.Length && text[i + 1] == '\n')
+                    {
+                        i++;
+                    }
+                    list.Add(new INPUT
+                    {
+                        type = 1u,
+                        ki = new KEYBDINPUT
+                        {
+                            wVk = 13
+                        }
+                    });
+                    list.Add(new INPUT
+                    {
+                        type = 1u,
+                        ki = new KEYBDINPUT
+                        {
+                            wVk = 13,
+                            dwFlags = 2u
+                        }
+                    });
+                    break;
+                case '\n':
+                    list.Add(new INPUT
+                    {
+                        type = 1u,
+                        ki = new KEYBDINPUT
+                        {
+                            wVk = 13
+                        }
+                    });
+                    list.Add(new INPUT
+                    {
+                        type = 1u,
+                        ki = new KEYBDINPUT
+                        {
+                            wVk = 13,
+                            dwFlags = 2u
+                        }
+                    });
+                    break;
+                case '\t':
+                    list.Add(new INPUT
+                    {
+                        type = 1u,
+                        ki = new KEYBDINPUT
+                        {
+                            wVk = 9
+                        }
+                    });
+                    list.Add(new INPUT
+                    {
+                        type = 1u,
+                        ki = new KEYBDINPUT
+                        {
+                            wVk = 9,
+                            dwFlags = 2u
+                        }
+                    });
+                    break;
+                default:
+                    list.Add(new INPUT
+                    {
+                        type = 1u,
+                        ki = new KEYBDINPUT
+                        {
+                            wVk = 0,
+                            wScan = c,
+                            dwFlags = 4u
+                        }
+                    });
+                    list.Add(new INPUT
+                    {
+                        type = 1u,
+                        ki = new KEYBDINPUT
+                        {
+                            wVk = 0,
+                            wScan = c,
+                            dwFlags = 6u
+                        }
+                    });
+                    break;
+                }
+            }
+            if (list.Count <= 0)
+            {
+                return;
+            }
+            try
+            {
+                SendInput((uint)list.Count, list.ToArray(), Marshal.SizeOf<INPUT>());
+            }
+            catch
+            {
+            }
+        }
+
+        private static void TapExtendedKey(byte vk)
+        {
+            SendKeyChord(new byte[1] { vk });
+        }
+
+        private static void TapKey(byte vk)
+        {
+            SendKeyChord(new byte[1] { vk });
+        }
+
     }
 }

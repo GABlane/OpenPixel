@@ -138,6 +138,10 @@ namespace OpenPixel.Core
         public bool DiscordReady { get; set; }
         public bool SteamReady { get; set; }
         public bool XboxReady { get; set; }
+        // One plain sentence per source, so an empty list always says why.
+        public string DiscordNote { get; set; } = "";
+        public string SteamNote { get; set; } = "";
+        public string XboxNote { get; set; } = "";
         public List<OnlineFriendInfo> Friends { get; } = new();
     }
 

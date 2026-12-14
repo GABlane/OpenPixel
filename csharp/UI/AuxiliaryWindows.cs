@@ -76,8 +76,33 @@ namespace OpenPixel.UI
 
         public static bool HasDesktopWidget(WidgetType type) => _widgets.Exists(w => !w.IsDisposed && w.WidgetType == type);
 
+        // One short note, used wherever a battery widget is picked on a machine that has none.
+        public static void ShowNoBatteryNote(GlobalAppState state)
+        {
+            if (state == null) return;
+            lock (state.SyncRoot)
+            {
+                state.ToastPopupType = TopPopupType.Notice;
+                state.ToastTitle = "This PC has no battery";
+                state.ToastSubtitle = "System stats added instead";
+                state.ToastProgress01 = 0.0f;
+                state.ToastIsReminder = false;
+                state.ToastStartMs = Environment.TickCount64;
+                state.ToastExpireMs = Environment.TickCount64 + 2600;
+                state.ToastActive = true;
+            }
+            try { WindowsSystemHooks.RequestUiWake(); } catch { }
+        }
+
         public static void ToggleDesktopWidget(GlobalAppState state, WidgetType type)
         {
+            // A desktop has no battery. Say so and give the user a widget that works
+            // instead of an empty card.
+            if (type == WidgetType.Batteries && !WindowsSystemHooks.HasBattery)
+            {
+                ShowNoBatteryNote(state);
+                type = WidgetType.PcStats;
+            }
             DesktopWidgetForm existing = _widgets.Find(w => w.WidgetType == type);
             if (existing != null)
             {
@@ -148,6 +173,17 @@ namespace OpenPixel.UI
                 form.Show();
                 form.AttachAndRender();
             }
+        }
+
+        // Puts the widgets recorded in settings on screen at their recorded spot. A config
+        // profile calls this so its widget layout takes effect without a restart.
+        public static void ApplyWidgetLayout(GlobalAppState state)
+        {
+            if (state?.Settings?.PinnedWidgets == null) return;
+            ApplySavedWidgetRecords(state, new List<WidgetPinRecord>(state.Settings.PinnedWidgets));
+            SaveCurrentWallpaperLayout(state);
+            ForceRepaintAllWidgets();
+            WindowsSystemHooks.RequestUiWake();
         }
 
         public static void NotifyWidgetLayoutChanged(GlobalAppState state, DesktopWidgetForm form)
@@ -377,7 +413,7 @@ namespace OpenPixel.UI
         public static void RefreshAllDesktopWidgets(GlobalAppState state)
         {
             TelemetryHistory.Sample(state.Telemetry);
-            StockQuotes.Refresh(state.Settings.StockSymbols);
+            StockQuotes.Refresh(state.Settings.StockSymbols, state);
             WeatherService.EnsureFresh(state);
             SyncWallpaperChangeIfNeeded(state);
 
@@ -653,6 +689,7 @@ namespace OpenPixel.UI
         private Rectangle _lastAttachedScreen;
         private bool _webReady;
         private bool _webInitStarted;
+        private bool _closing;
         private bool _paused;
         private bool _lastSentPaused;
 
@@ -754,7 +791,11 @@ namespace OpenPixel.UI
             }
             catch (Exception ex)
             {
-                ConfigManager.LogDiagnostic("live-wallpaper WebView2 init failed: " + ex.Message);
+                // Closing the window aborts a pending init (E_ABORT); that is a normal
+                // shutdown, not a fault, so it must not fill the log with errors.
+                bool aborted = ex is System.Runtime.InteropServices.COMException com && (uint)com.HResult == 0x80004004;
+                if (!IsDisposed && !_closing && !aborted)
+                    ConfigManager.LogDiagnostic("live-wallpaper WebView2 init failed: " + ex.Message);
             }
         }
 
@@ -960,6 +1001,7 @@ namespace OpenPixel.UI
 
         protected override void Dispose(bool disposing)
         {
+            _closing = true;
             if (disposing)
             {
                 _timer.Stop();
@@ -1039,6 +1081,7 @@ namespace OpenPixel.UI
         private bool _trayExpanded;
         private long _lastAnimMs;
         private long _lastPaintMs;
+        private long _lastNativeHideMs;
         private bool _paintPending;
         private int _clockSecond = -1;
         private bool _forceHidden;
@@ -1168,6 +1211,13 @@ namespace OpenPixel.UI
             int second = DateTime.Now.Second;
             if (second != _clockSecond) { _clockSecond = second; moved = true; }
 
+            // Idle throttle: 83 Hz only while a wave/hover/slide is actually moving.
+            // An idle taskbar wakes 5 times per second instead of 83, which removes
+            // most of its idle CPU without changing how it feels.
+            bool idleNow = !moved && !_paintPending && _mouseX < 0.0f;
+            int wantedInterval = idleNow ? 200 : 12;
+            if (_animTimer.Interval != wantedInterval) _animTimer.Interval = wantedInterval;
+
             if ((moved || _paintPending) && Stopwatch.GetElapsedTime(_lastPaintMs, nowTicks).TotalMilliseconds >= 8.0)
                 RenderNow();
         }
@@ -1236,8 +1286,15 @@ namespace OpenPixel.UI
         {
             if (IsDisposed) { _visibilityTimer.Stop(); return; }
 
-            if (_state.Settings.BottomTaskbarEnabled)
+            // Auto-hide needs a fast 120ms poll; a docked taskbar only needs to
+            // notice fullscreen apps, so it polls 4x less often.
+            int visInterval = _state.Settings.TaskbarAutoHideMaximized ? 120 : 500;
+            if (_visibilityTimer.Interval != visInterval) _visibilityTimer.Interval = visInterval;
+
+            long nowVisibleMs = Environment.TickCount64;
+            if (_state.Settings.BottomTaskbarEnabled && nowVisibleMs - _lastNativeHideMs >= 1500)
             {
+                _lastNativeHideMs = nowVisibleMs;
                 AuxiliaryWindows.HideWindowsNativeTaskbar();
             }
 
@@ -1439,15 +1496,15 @@ namespace OpenPixel.UI
                 return;
             }
 
-            // Sync taskbar size automatically with Notch Size (PillSizePercent) and guarantee it fits the monitor!
-            float tbScale = Math.Clamp(_state.Settings.PillSizePercent / 100.0f, 0.72f, 1.25f);
+            // Independent Taskbar Size (TaskbarSizePercent, decoupled from Notch Size) and guaranteed to fit the monitor!
+            float tbScale = Math.Clamp(_state.Settings.TaskbarSizePercent / 100.0f, 0.70f, 1.30f);
             _tbScale = tbScale;
 
             Rectangle monitor = TargetMonitor().Bounds;
             long nowTick = Environment.TickCount64;
             int maxLogicalW = (int)MathF.Floor((monitor.Width - 16) / tbScale);
             int maxFitApps = Math.Max(3, Math.Min(16, (maxLogicalW - 430) / 46));
-            if (nowTick - _lastAppsRefreshMs >= 400 || _cachedDockApps.Count == 0 || _cachedDockApps.Count > maxFitApps)
+            if (nowTick - _lastAppsRefreshMs >= 1500 || _cachedDockApps.Count == 0 || _cachedDockApps.Count > maxFitApps)
             {
                 _lastAppsRefreshMs = nowTick;
                 TaskbarApps.Refresh();
@@ -1921,6 +1978,7 @@ namespace OpenPixel.UI
             _mouseX = e.X / sc;
             _mouseY = e.Y / sc;
             _paintPending = true;
+            if (_animTimer.Interval != 12) _animTimer.Interval = 12;
             UpdateHoverPopup(_mouseX, _mouseY);
         }
 
@@ -2073,6 +2131,15 @@ namespace OpenPixel.UI
                 }
             }
 
+            ContextMenuStrip menu = BuildTaskbarMenu(_state, hitApp, previewOnly: false);
+            menu.Closed += (_, _) => BeginInvoke(new Action(() => menu.Dispose()));
+            menu.Show(this, new Point(Math.Max(0, x), Math.Max(0, y - 4)), ToolStripDropDownDirection.AboveRight);
+        }
+
+        /// <summary>Menu the taskbar shows on right-click. A preview builds the same
+        /// items with no actions, so a test can render and measure it.</summary>
+        public static ContextMenuStrip BuildTaskbarMenu(GlobalAppState state, TaskbarApp hitApp, bool previewOnly)
+        {
             var menu = new ContextMenuStrip
             {
                 ShowImageMargin = false,
@@ -2093,14 +2160,14 @@ namespace OpenPixel.UI
                 menu.Items.Add(hdr);
                 menu.Items.Add(new ToolStripSeparator());
 
-                var openItem = new ToolStripMenuItem(hitApp.Running ? "Bring to front" : "Open");
-                openItem.Click += (_, _) => TaskbarApps.Activate(hitApp);
+                var openItem = new ToolStripMenuItem(hitApp.Running ? Localization.T("Bring to front") : Localization.T("Open"));
+                if (!previewOnly) openItem.Click += (_, _) => TaskbarApps.Activate(hitApp);
                 menu.Items.Add(openItem);
 
                 if (!string.IsNullOrWhiteSpace(hitApp.LaunchPath))
                 {
-                    var newWin = new ToolStripMenuItem("New window");
-                    newWin.Click += (_, _) =>
+                    var newWin = new ToolStripMenuItem(Localization.T("New window"));
+                    if (!previewOnly) newWin.Click += (_, _) =>
                     {
                         try { Process.Start(new ProcessStartInfo(hitApp.LaunchPath) { UseShellExecute = true }); } catch { }
                     };
@@ -2121,14 +2188,14 @@ namespace OpenPixel.UI
                             if (string.IsNullOrWhiteSpace(wTitle)) wTitle = title;
                             if (wTitle.Length > 34) wTitle = wTitle.Substring(0, 31) + "...";
                             var winItem = new ToolStripMenuItem(wTitle);
-                            winItem.Click += (_, _) => TaskbarApps.ActivateWindow(wCopy);
+                            if (!previewOnly) winItem.Click += (_, _) => TaskbarApps.ActivateWindow(wCopy);
                             menu.Items.Add(winItem);
                         }
                     }
 
                     menu.Items.Add(new ToolStripSeparator());
-                    var closeItem = new ToolStripMenuItem(hitApp.Windows.Count > 1 ? $"Close all windows ({hitApp.Windows.Count})" : "Close window");
-                    closeItem.Click += (_, _) =>
+                    var closeItem = new ToolStripMenuItem(hitApp.Windows.Count > 1 ? string.Format(Localization.T("Close all windows ({0})"), hitApp.Windows.Count) : Localization.T("Close window"));
+                    if (!previewOnly) closeItem.Click += (_, _) =>
                     {
                         if (hitApp.Windows.Count > 1)
                         {
@@ -2144,9 +2211,9 @@ namespace OpenPixel.UI
                     };
                     menu.Items.Add(closeItem);
 
-                    var endTask = new ToolStripMenuItem("End task");
+                    var endTask = new ToolStripMenuItem(Localization.T("End task"));
                     endTask.ForeColor = Color.FromArgb(255, 255, 96, 92);
-                    endTask.Click += (_, _) =>
+                    if (!previewOnly) endTask.Click += (_, _) =>
                     {
                         try
                         {
@@ -2164,34 +2231,33 @@ namespace OpenPixel.UI
             }
             else
             {
-                var tbSettings = new ToolStripMenuItem("Taskbar settings");
-                tbSettings.Click += (_, _) =>
+                var tbSettings = new ToolStripMenuItem(Localization.T("Taskbar settings"));
+                if (!previewOnly) tbSettings.Click += (_, _) =>
                 {
-                    _state.ActiveSettingsCat = SettingsCategory.Taskbar;
+                    state.ActiveSettingsCat = SettingsCategory.Taskbar;
                     try { Process.Start(new ProcessStartInfo("ms-settings:taskbar") { UseShellExecute = true }); } catch { }
                 };
                 menu.Items.Add(tbSettings);
 
-                var taskMgr = new ToolStripMenuItem("Task Manager");
-                taskMgr.Click += (_, _) =>
+                var taskMgr = new ToolStripMenuItem(Localization.T("Task Manager"));
+                if (!previewOnly) taskMgr.Click += (_, _) =>
                 {
                     try { Process.Start(new ProcessStartInfo("taskmgr.exe") { UseShellExecute = true }); } catch { }
                 };
                 menu.Items.Add(taskMgr);
 
-                var quickSettings = new ToolStripMenuItem("Quick Settings");
-                quickSettings.Click += (_, _) => OpenQuickSettings();
+                var quickSettings = new ToolStripMenuItem(Localization.T("Quick Settings"));
                 menu.Items.Add(quickSettings);
 
                 menu.Items.Add(new ToolStripSeparator());
-                var showDesk = new ToolStripMenuItem("Show desktop");
-                showDesk.Click += (_, _) => TriggerShowDesktop();
+                var showDesk = new ToolStripMenuItem(Localization.T("Show desktop"));
                 menu.Items.Add(showDesk);
             }
 
-            menu.Closed += (_, _) => BeginInvoke(new Action(() => menu.Dispose()));
-            menu.Show(this, new Point(x, Math.Max(0, y - 4)), ToolStripDropDownDirection.AboveRight);
+            return menu;
         }
+
+        public bool SavePreview(string path) => _renderer.SaveSurfacePng(path);
 
         protected override void Dispose(bool disposing)
         {

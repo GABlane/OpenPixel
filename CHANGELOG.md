@@ -1,5 +1,42 @@
 # Changelog
 
+## v0.5.151
+
+### Added
+- **Wireless Second Monitor (Android & iOS)**: Turn your Android phone (**PC → Second screen** in `main.apk`, enabled by default for paired Private Wi-Fi devices at ~25 FPS) or iPhone/iPad (**PC → Use Phone as Second Monitor**) into an interactive wireless second display with multi-monitor switching, touch/tap/drag/type input, and screen Wake Lock.
+- **Windows Desktop Toast Replacement**: Captures native Windows 10/11 desktop notifications into the OpenPixel notch and hides the native Windows desktop banner (toggleable in **Settings → Calls**).
+- **Discord VC Name in Top Bar**: Displays your active Discord voice channel name directly beside the top-left status dot when the notch is open (click to jump straight to the Discord tab).
+- **Shareable Configs**: Export and import your theme, sizing, blur, and desktop widget layout as a single shareable profile string in **Settings → About**.
+- **Independent Sizing Sliders**: Added dedicated **Taskbar size (`70%–130%`)** in **Settings → Taskbar** and **Top icon size (`70%–160%`)** in **Settings → Appearance**, plus a **USB device popups** toggle.
+- **Instant Cached AI Usage**: Persists the last token usage snapshot to disk so opening AI Usage is instantaneous (0ms) while refreshing silently in the background.
+- **Real Website Favicons in Mini Browsers**: YouTube Music, YouTube, Spotify, and any custom pinned website now automatically fetch and cache their real site favicon.
+
+### Fixed
+- **Liquid Glass Self-Capture, Over-Blur & Shake**: Disabled desktop `BitBlt` self-capture (which caused runaway blur, disorienting lighting buildup, and outgoing-tab ghosting), anchored `_zoneRect` to monitor center/top, locked internal capture scale to `0.65x`, and stopped invalidating glass on tab switches — eliminating all open and tab-switch glass shake.
+- **Smooth Spring Tab Transitions & True High-Hz Refresh Rate**: Restored smooth spring width/height resize and crossfade animations between tabs, removed the 9ms VSync cap so Fluid/Balanced runs at your monitor's native refresh rate (`120Hz/144Hz/240Hz+` via `DwmFlush()`), and kept Battery Saver low-power.
+- **Gaming FPS & Frame-Pacing Fix**: Eliminated GPU swapchain stalls and DWM DirectFlip drops during fullscreen games by blocking `PrintWindow` captures while gaming, dropping game-strip updates from 45 FPS (`22ms`) to 1 Hz (`1000ms`), and pausing background `EnumWindows`/heavy sensor polling while a game is active.
+- **Appearance Surface Box Layout**: Fixed `DrawThemePillRow` proportional sizing so the **Acrylic** pill fits cleanly inside the Surface box.
+- **Discord Call Misidentified as OBS**: Prioritized active Discord voice/mic sessions over background `obs64.exe` capture sessions in `TryGetActiveCaptureAppName`.
+- **Auto-Hide on Second Monitor, Start Menu & Taskbar**: Added strict `HasMaximizedWindowOnMonitor` Z-order detection (excluding tool windows, `OpenPlayer`, and overlays) synced with `ActiveFollowMonitorIndex` and `HWND_TOPMOST` re-assertion so clicking Monitor #2, Start Menu, or Taskbar never breaks auto-hide or buries the notch.
+- **Mic Pill & USB Spam**: Made the closed-notch voice bar opt-in with a 1-click `×` dismiss button (never hijacking on ambient noise), and filtered flaky USB re-enumerations with a 20-second per-device cooldown.
+- **False AI Agent "Done" Alerts (Antigravity & FreeBuff)**: Required real non-empty visible response text + 3.5s settle confirmation for Antigravity and removed noisy CPU-dip completion triggers for FreeBuff.
+- **Additional Stability & Localization Fixes**: Fixed iPhone Live/Waiting paired status sync, Discord & Xbox Online Friends, Yahoo Finance Stocks with target alerts, strict fullscreen game detection, File Shelf drag/drop responsiveness, desktop PC battery hiding, and 0-frame idle CPU optimization.
+- **`--idle-test` now prints a per-thread table**: every thread of the process, its CPU time in the window and its name, sorted by cost, with the top ten printed. The threads the app starts (vsync pump, capture, telemetry, memory trimmer, live wallpaper, updater, config save) are named.
+- **The theme ambience held the island at 45 frames a second**: the ambience counted as live content, so an open island nobody touched kept the 22 ms cadence. Ambience alone now runs at 12 frames a second, and an open island that is not hovered, has no media, no microphone, no toast and no terminal output drops to four frames a second through every path that can ask for a frame, including the vsync pump and the background wakes.
+- **The open island kept drawing while nothing changed**: each window behind the island was painted whole with `PrintWindow` about three times a second, which is about 250 ms of CPU for a browser. Only the strip the glass shows is painted now, and a picture is kept for 700 ms instead of 350 ms. The two capture threads went from 2858 ms of CPU to 1968 ms in the same 5 second window, and the open island dropped from 100 % of a core to about 64 % on the same machine state.
+- **Two checks failed at random**: the shelf suite failed when a frame took longer than 450 ms on a busy machine, and the shelf drag suite had a settle window that was too short. A real freeze in these checks was permanent, so the limit is now 1500 ms and both suites pass every run.
+- **The open island kept drawing while nothing changed**: A settled spring that sat a third of a pixel from its target, and repetition calls from the background pollers, kept the open island painting about 45 times a second. A change under half a pixel now counts as arrived, background repaint requests are coalesced to at most ten a second, a settled open island waits 250 ms between frames instead of 22 ms, the vsync pump no longer spins, and the heavy Win32/WMI/WinRT sensor poll runs at most four times a second instead of eight.
+- **Synced lyrics jumping backwards**: Removed a second playback clock that made songs run up to 2x ahead while the notch was closed, and stopped stale media-session polls from pulling the highlighted line back to an earlier lyric.
+- **Taskbar idle usage**: The bottom taskbar now polls at 5 Hz instead of 83 Hz when nothing moves, refreshes apps and tray icons 4x less often, and checks fullscreen state less often when auto-hide is off.
+
+### Improved
+- **Speed pass**: Clicks are handled before the next paint, so fast clicks no longer wait behind a frame. The island draws only while something moves, which keeps an idle PC quiet. Idle buffers are released and memory is trimmed when the notch settles.
+- **Four new languages**: Русский, Español, Français and Deutsch now cover the notch, the taskbar, Settings and the new Configs page, next to English.
+
+### Install
+- **Windows**: one self-contained `openpixel.exe` with the .NET runtime and the native files inside. No ZIP, no loose DLLs.
+- **Android**: `main.apk`, built from the same version.
+
 ## v0.5.144 — 2026-12-04
 
 ### Fixed

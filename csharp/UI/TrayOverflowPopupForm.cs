@@ -382,7 +382,7 @@ namespace OpenPixel.UI
                 using var ef = new Font("Segoe UI", 8.5f);
                 using var eb = new SolidBrush(mutedCol);
                 using var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
-                g.DrawString("No hidden tray apps", ef, eb, new RectangleF(Pad, Pad + HeaderH, Width - Pad * 2, 30), sf);
+                g.DrawString(Localization.T("No hidden tray apps"), ef, eb, new RectangleF(Pad, Pad + HeaderH, Width - Pad * 2, 30), sf);
                 return;
             }
 

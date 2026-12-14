@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Windows.Forms;
@@ -164,7 +165,7 @@ namespace OpenPixel.UI
             catch { }
         }
 
-        public static void SetupDiscordWizard(GlobalAppState state)
+        private static void SetupDiscordWizardLegacy(GlobalAppState state)
         {
             if (state == null) return;
             using var dlg = new Form
@@ -310,6 +311,319 @@ namespace OpenPixel.UI
             dlg.Controls.AddRange(new Control[] { title, steps, portalBtn, copyUrlBtn, cidLbl, cidBox, secLbl, secBox, saveBtn, cancelBtn });
             dlg.AcceptButton = saveBtn;
             dlg.CancelButton = cancelBtn;
+            dlg.ShowDialog();
+        }
+
+        // One short screen, plain words, one click per step. Only two numbers are
+        // typed: the Client ID and the Secret. The address is copied for the user,
+        // the Discord page opens from here, and the screen says what Discord adds
+        // before and after it connects.
+        public static void SetupDiscordWizard(GlobalAppState state)
+        {
+            if (state == null) return;
+            using var dlg = new Form
+            {
+                Text = Localization.T("Turn on Discord in OpenPixel"),
+                Width = 540,
+                Height = 660,
+                FormBorderStyle = FormBorderStyle.FixedDialog,
+                StartPosition = FormStartPosition.CenterScreen,
+                MaximizeBox = false,
+                MinimizeBox = false,
+                TopMost = true,
+                BackColor = Color.FromArgb(18, 18, 22),
+                ForeColor = Color.FromArgb(240, 240, 245),
+                Font = new Font("Segoe UI", 10f)
+            };
+
+            var title = new Label
+            {
+                Text = Localization.T("Turn on Discord in OpenPixel"),
+                Font = new Font("Segoe UI", 14f, FontStyle.Bold),
+                ForeColor = Color.White,
+                Left = 22, Top = 16, Width = 480, Height = 30
+            };
+            var sub = new Label
+            {
+                Text = Localization.T("One time only. About one minute. No token hunting."),
+                ForeColor = Color.FromArgb(168, 172, 184),
+                Left = 22, Top = 48, Width = 480, Height = 22
+            };
+
+            var step1 = new Label
+            {
+                Text = "1.  " + Localization.T("Open the Discord page, click New Application, and name it OpenPixel."),
+                ForeColor = Color.FromArgb(214, 217, 226),
+                Left = 22, Top = 80, Width = 480, Height = 36
+            };
+            var openBtn = new Button
+            {
+                Text = Localization.T("Open the Discord page"),
+                Left = 40, Top = 116, Width = 200, Height = 32,
+                FlatStyle = FlatStyle.Flat,
+                BackColor = Color.FromArgb(88, 101, 242),
+                ForeColor = Color.White
+            };
+            openBtn.FlatAppearance.BorderSize = 0;
+            openBtn.Click += (_, _) => OpenDiscordDeveloper();
+
+            var step2 = new Label
+            {
+                Text = "2.  " + Localization.T("On that page click OAuth2, add the address to Redirects, and click Save Changes."),
+                ForeColor = Color.FromArgb(214, 217, 226),
+                Left = 22, Top = 158, Width = 480, Height = 36
+            };
+            var copyBtn = new Button
+            {
+                Text = Localization.T("Copy the address"),
+                Left = 40, Top = 194, Width = 200, Height = 32,
+                FlatStyle = FlatStyle.Flat,
+                BackColor = Color.FromArgb(44, 46, 56),
+                ForeColor = Color.White
+            };
+            copyBtn.FlatAppearance.BorderSize = 0;
+            copyBtn.Click += (_, _) =>
+            {
+                CopyDiscordRedirectUrl();
+                copyBtn.Text = Localization.T("Address copied");
+            };
+
+            var step3 = new Label
+            {
+                Text = "3.  " + Localization.T("Copy the Client ID. Click Reset Secret and copy the Secret. Paste both here."),
+                ForeColor = Color.FromArgb(214, 217, 226),
+                Left = 22, Top = 236, Width = 480, Height = 36
+            };
+
+            var cidBox = new TextBox
+            {
+                Left = 40, Top = 276, Width = 440,
+                Text = state.Settings.DiscordClientId ?? "",
+                BackColor = Color.FromArgb(32, 33, 38),
+                ForeColor = Color.White,
+                BorderStyle = BorderStyle.FixedSingle
+            };
+            string existingSecret = CredentialStore.Read(FeatureCredentialTargets.DiscordClientSecret);
+            var secBox = new TextBox
+            {
+                Left = 40, Top = 310, Width = 440,
+                Text = existingSecret ?? "",
+                UseSystemPasswordChar = true,
+                BackColor = Color.FromArgb(32, 33, 38),
+                ForeColor = Color.White,
+                BorderStyle = BorderStyle.FixedSingle
+            };
+            var cidHint = new Label { Text = Localization.T("Client ID"), ForeColor = Color.FromArgb(150, 154, 166), Left = 40, Top = 258, Width = 200, Height = 18 };
+            var secHint = new Label { Text = Localization.T("Secret"), ForeColor = Color.FromArgb(150, 154, 166), Left = 40, Top = 292, Width = 200, Height = 18 };
+
+            var benefits = new Label
+            {
+                Text = Localization.T("What you get: mute and deafen from the notch, volume for each person, the noise filter, one-click voice join, a call timer, and your online Discord friends in the Friends widget."),
+                ForeColor = Color.FromArgb(140, 226, 170),
+                Left = 22, Top = 352, Width = 480, Height = 56
+            };
+
+            var saveBtn = new Button
+            {
+                Text = Localization.T("Save and connect"),
+                Left = 40, Top = 418, Width = 210, Height = 38,
+                FlatStyle = FlatStyle.Flat,
+                BackColor = Color.FromArgb(48, 209, 88),
+                ForeColor = Color.FromArgb(12, 14, 16),
+                Font = new Font("Segoe UI", 10f, FontStyle.Bold)
+            };
+            saveBtn.FlatAppearance.BorderSize = 0;
+
+            var closeBtn = new Button
+            {
+                Text = Localization.T("Close"),
+                Left = 260, Top = 418, Width = 120, Height = 38,
+                FlatStyle = FlatStyle.Flat,
+                BackColor = Color.FromArgb(40, 40, 46),
+                ForeColor = Color.White
+            };
+            closeBtn.FlatAppearance.BorderSize = 0;
+            closeBtn.Click += (_, _) => dlg.Close();
+
+            var status = new Label
+            {
+                Text = "",
+                ForeColor = Color.FromArgb(205, 208, 218),
+                Left = 22, Top = 468, Width = 480, Height = 96,
+                TextAlign = ContentAlignment.TopLeft
+            };
+
+            saveBtn.Click += (_, _) =>
+            {
+                string cid = (cidBox.Text ?? "").Trim();
+                string sec = (secBox.Text ?? "").Trim();
+                if (cid.Length == 0)
+                {
+                    status.ForeColor = Color.FromArgb(255, 170, 160);
+                    status.Text = Localization.T("The Client ID is empty. Copy it from the Discord page and paste it in the first box.");
+                    return;
+                }
+                state.Settings.DiscordClientId = cid;
+                if (!string.IsNullOrEmpty(sec))
+                    CredentialStore.Save(FeatureCredentialTargets.DiscordClientSecret, sec);
+                Save(state);
+                status.ForeColor = Color.FromArgb(205, 208, 218);
+                status.Text = Localization.T("Connecting to Discord. If Discord asks, press Authorize.");
+                DiscordService.Connect(state);
+            };
+
+            using var poll = new System.Windows.Forms.Timer { Interval = 700 };
+            poll.Tick += (_, _) =>
+            {
+                if (state.Discord.Connected)
+                {
+                    status.ForeColor = Color.FromArgb(140, 226, 170);
+                    status.Text = Localization.T("Connected. Voice, the noise filter and your Discord friends are on now.");
+                }
+                else if (!string.IsNullOrWhiteSpace(state.Discord.Error))
+                {
+                    status.ForeColor = Color.FromArgb(255, 170, 160);
+                    status.Text = DiscordService.PlainError(state.Discord.Error);
+                }
+            };
+            poll.Start();
+
+            dlg.Controls.AddRange(new Control[] { title, sub, step1, openBtn, step2, copyBtn, step3, cidHint, cidBox, secHint, secBox, benefits, saveBtn, closeBtn, status });
+            dlg.AcceptButton = saveBtn;
+            dlg.CancelButton = closeBtn;
+            dlg.ShowDialog();
+            poll.Stop();
+        }
+
+        public static StockTarget FindStockTarget(GlobalAppState state, string symbol)
+        {
+            if (state == null || state.Settings.StockTargets == null || string.IsNullOrWhiteSpace(symbol)) return null;
+            foreach (StockTarget t in state.Settings.StockTargets)
+            {
+                if (t != null && string.Equals((t.Symbol ?? "").Trim(), symbol.Trim(), StringComparison.OrdinalIgnoreCase)) return t;
+            }
+            return null;
+        }
+
+        // Stocks: one short screen. One line per symbol, with the high and the low
+        // target after it. Prices are fetched and checked the moment you save.
+        public static void ManageStocks(GlobalAppState state)
+        {
+            if (state == null) return;
+            var sb = new System.Text.StringBuilder();
+            var symbols = state.Settings.StockSymbols ?? new List<string>();
+            foreach (string raw in symbols)
+            {
+                string sym = (raw ?? "").Trim();
+                if (sym.Length == 0) continue;
+                StockTarget t = FindStockTarget(state, sym);
+                sb.Append(sym.ToUpperInvariant());
+                double high = t?.HighTarget ?? 0, low = t?.LowTarget ?? 0;
+                if (high > 0 || low > 0)
+                {
+                    sb.Append(' ').Append(high.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture));
+                    sb.Append(' ').Append(low.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture));
+                }
+                sb.AppendLine();
+            }
+
+            using var dlg = new Form
+            {
+                Text = Localization.T("Stocks"),
+                Width = 580,
+                Height = 560,
+                FormBorderStyle = FormBorderStyle.FixedDialog,
+                StartPosition = FormStartPosition.CenterScreen,
+                MaximizeBox = false,
+                MinimizeBox = false,
+                TopMost = true,
+                BackColor = Color.FromArgb(18, 18, 22),
+                ForeColor = Color.FromArgb(240, 240, 245),
+                Font = new Font("Segoe UI", 10f)
+            };
+
+            var title = new Label
+            {
+                Text = Localization.T("Stocks"),
+                Font = new Font("Segoe UI", 14f, FontStyle.Bold),
+                ForeColor = Color.White,
+                Left = 20, Top = 14, Width = 520, Height = 28
+            };
+            var info = new Label
+            {
+                Text = Localization.T(StockQuotes.SourceNote) + " " +
+                       StockQuotes.StatusLine(StockQuotes.LastUpdateMs, Environment.TickCount64, symbols.Count > 0, StockQuotes.LastError),
+                ForeColor = Color.FromArgb(168, 172, 184),
+                Left = 20, Top = 44, Width = 520, Height = 40
+            };
+            var hint = new Label
+            {
+                Text = Localization.T("One symbol per line: AAPL 250 180. The two numbers are your high and low target. Use 0 for no target. BTC-USD and other symbols from Yahoo Finance work too."),
+                ForeColor = Color.FromArgb(168, 172, 184),
+                Left = 20, Top = 86, Width = 520, Height = 44
+            };
+            var box = new TextBox
+            {
+                Multiline = true,
+                ScrollBars = ScrollBars.Vertical,
+                Left = 20, Top = 132, Width = 520, Height = 320,
+                Text = sb.ToString().Replace("\r\n", "\n").TrimEnd('\n'),
+                BackColor = Color.FromArgb(32, 33, 38),
+                ForeColor = Color.White,
+                BorderStyle = BorderStyle.FixedSingle,
+                Font = new Font("Consolas", 10.5f)
+            };
+
+            var saveBtn = new Button
+            {
+                Text = Localization.T("Save"),
+                Left = 20, Top = 462, Width = 150, Height = 36,
+                FlatStyle = FlatStyle.Flat,
+                BackColor = Color.FromArgb(48, 209, 88),
+                ForeColor = Color.FromArgb(12, 14, 16),
+                Font = new Font("Segoe UI", 10f, FontStyle.Bold)
+            };
+            saveBtn.FlatAppearance.BorderSize = 0;
+            saveBtn.Click += (_, _) =>
+            {
+                var newSymbols = new List<string>();
+                var newTargets = new List<StockTarget>();
+                foreach (string line in (box.Text ?? "").Split('\n'))
+                {
+                    string[] parts = line.Trim().Split(new[] { ' ', '\t', ',', ';' }, StringSplitOptions.RemoveEmptyEntries);
+                    if (parts.Length == 0) continue;
+                    string sym = parts[0].Trim().ToUpperInvariant();
+                    if (sym.Length == 0 || sym.Length > 14) continue;
+                    if (newSymbols.Contains(sym)) continue;
+                    double high = 0, low = 0;
+                    if (parts.Length > 1)
+                        double.TryParse(parts[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out high);
+                    if (parts.Length > 2)
+                        double.TryParse(parts[2], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out low);
+                    newSymbols.Add(sym);
+                    if (high > 0 || low > 0)
+                        newTargets.Add(new StockTarget { Symbol = sym, HighTarget = Math.Max(0, high), LowTarget = Math.Max(0, low) });
+                }
+                state.Settings.StockSymbols = newSymbols;
+                state.Settings.StockTargets = newTargets;
+                StockQuotes.Refresh(newSymbols, state);
+                Save(state);
+                dlg.Close();
+            };
+            var closeBtn = new Button
+            {
+                Text = Localization.T("Close"),
+                Left = 180, Top = 462, Width = 110, Height = 36,
+                FlatStyle = FlatStyle.Flat,
+                BackColor = Color.FromArgb(40, 40, 46),
+                ForeColor = Color.White
+            };
+            closeBtn.FlatAppearance.BorderSize = 0;
+            closeBtn.Click += (_, _) => dlg.Close();
+
+            dlg.Controls.AddRange(new Control[] { title, info, hint, box, saveBtn, closeBtn });
+            dlg.AcceptButton = saveBtn;
+            dlg.CancelButton = closeBtn;
             dlg.ShowDialog();
         }
 

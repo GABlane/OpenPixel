@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    Builds and publishes one OpenPixel update to everyone who is running it.
+    Builds and publishes one OpenPixel release for Windows and Android.
 
 .DESCRIPTION
     Single-command release:
@@ -13,9 +13,9 @@
       5. Commits the version bump, tags v<version>, pushes, and creates a normal
          GitHub Release on the repo the in-app updater polls. The release gets
          the Windows setup, the automatic-update ZIP, and the APK when requested.
-      6. Running Windows clients pick it up within 10 minutes (or 6 s after the
-         next launch), show "Installing update", swap the files, restart
-         themselves, then show "Update installed".
+      6. Clients show the new version in Settings > About. They install it only
+         when the user presses Download latest version, picks a version, or
+         turns on auto-update.
 
     Prerequisites (one time):
       winget install --id GitHub.cli
@@ -210,7 +210,7 @@ if ($Notes) {
     $releaseArgs += @("--notes", $Notes)
 }
 else {
-    $releaseArgs += @("--notes", "OpenPixel $Tag. The single-file Windows setup and automatic-update ZIP are attached; running clients update automatically within 10 minutes.")
+    $releaseArgs += @("--notes", "OpenPixel $Tag. The single-file Windows setup and automatic-update ZIP are attached. Clients stay on their installed version until someone presses Download latest version in Settings > About, or turns on auto-update.")
 }
 & gh @releaseArgs
 if ($LASTEXITCODE -ne 0) { Fail "gh release create failed. The git tag is already pushed; create the release manually or bump the version." }
@@ -218,7 +218,7 @@ if ($LASTEXITCODE -ne 0) { Fail "gh release create failed. The git tag is alread
 Step "Done"
 Write-Host "Published $Tag to $ReleaseRepo" -ForegroundColor Green
 Write-Host "Windows setup and automatic-update ZIP are attached."
-Write-Host "Running Windows clients update within 10 minutes (or 6 seconds after next launch)."
+Write-Host "Windows clients stay on their installed version unless auto-update is on or a version is installed from Settings > About."
 if (-not $IncludeAndroid) {
     Write-Host "Android was not rebuilt; no APK was attached to this release." -ForegroundColor Yellow
 }

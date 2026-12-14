@@ -2,12 +2,16 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.IO;
 using System.Net;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Windows.Forms;
 using OpenPixel.Core;
 using OpenPixel.Rendering;
 
@@ -47,7 +51,7 @@ namespace OpenPixel.Services
             {
                 lock (SessionLock)
                 {
-                    if (AuthorizedTokens.Contains(tok)) return true;
+                    if (AuthorizedTokens.Contains(tok)) { issuedToken = tok; return true; }
                 }
             }
 
@@ -84,6 +88,8 @@ namespace OpenPixel.Services
             out (string Status, string ContentType, byte[] Body, string ExtraHeaders) response)
         {
             response = default;
+            if (path.Equals("/monitor", StringComparison.OrdinalIgnoreCase))
+                path = "/ios/monitor";
             if (!path.Equals("/ios", StringComparison.OrdinalIgnoreCase) &&
                 !path.StartsWith("/ios/", StringComparison.OrdinalIgnoreCase))
             {
@@ -138,6 +144,10 @@ namespace OpenPixel.Services
             {
                 if (IsAuthorized(state, remoteIp, queryParams, out string tok))
                 {
+                    // The notch reads the paired phone list. The web app kept its own
+                    // token list, so a working iPhone still showed "Waiting". The phone
+                    // now joins the same list, marked as seen right now.
+                    MarkIosDeviceActive(state, tok, remoteIp);
                     string json = JsonSerializer.Serialize(new { ok = true, token = tok, pcName = Environment.MachineName });
                     response = ("200 OK", "application/json", Encoding.UTF8.GetBytes(json), "Cache-Control: no-store\r\n");
                 }
@@ -148,16 +158,77 @@ namespace OpenPixel.Services
                 return true;
             }
 
-            if (!IsAuthorized(state, remoteIp, queryParams, out _))
+            if (!IsAuthorized(state, remoteIp, queryParams, out string activeToken))
             {
                 response = ("401 Unauthorized", "application/json", Encoding.UTF8.GetBytes("{\"ok\":false,\"needPin\":true}"), "");
                 return true;
             }
 
+            // Every action from the phone proves it is still talking to the PC, so the
+            // notch stays on "Live" and falls back to "Waiting" when the phone stops.
+            MarkIosDeviceActive(state, activeToken, remoteIp);
+
             if (path.Equals("/ios/api/state", StringComparison.OrdinalIgnoreCase))
             {
                 string json = BuildStateJson(state);
                 response = ("200 OK", "application/json", Encoding.UTF8.GetBytes(json), "Cache-Control: no-store\r\n");
+                return true;
+            }
+
+            if (path.Equals("/ios/monitor", StringComparison.OrdinalIgnoreCase))
+            {
+                string activeTok = queryParams.TryGetValue("tok", out string t) ? t : "";
+                string html = BuildMonitorHtml(activeTok);
+                response = ("200 OK", "text/html; charset=utf-8", Encoding.UTF8.GetBytes(html), "Cache-Control: no-store\r\n");
+                return true;
+            }
+
+            if (path.Equals("/ios/api/monitor/list", StringComparison.OrdinalIgnoreCase))
+            {
+                var screens = Screen.AllScreens;
+                var list = new List<object>();
+                for (int i = 0; i < screens.Length; i++)
+                {
+                    var sc = screens[i];
+                    list.Add(new
+                    {
+                        id = i,
+                        name = sc.Primary ? $"Display {i + 1} (Main)" : $"Display {i + 1}",
+                        width = sc.Bounds.Width,
+                        height = sc.Bounds.Height,
+                        primary = sc.Primary
+                    });
+                }
+                string json = JsonSerializer.Serialize(new { monitors = list });
+                response = ("200 OK", "application/json", Encoding.UTF8.GetBytes(json), "Cache-Control: no-store\r\n");
+                return true;
+            }
+
+            if (path.Equals("/ios/api/monitor/frame", StringComparison.OrdinalIgnoreCase))
+            {
+                int.TryParse(queryParams.TryGetValue("m", out string sm) ? sm : "0", out int monIdx);
+                int.TryParse(queryParams.TryGetValue("w", out string sw) ? sw : "1280", out int maxW);
+                int.TryParse(queryParams.TryGetValue("q", out string sq) ? sq : "68", out int qual);
+                byte[] jpeg = CaptureMonitorFrameJpeg(monIdx, Math.Clamp(maxW, 480, 1920), Math.Clamp(qual, 35, 92));
+                if (jpeg.Length == 0)
+                {
+                    response = ("500 Internal Server Error", "text/plain", Array.Empty<byte>(), "Cache-Control: no-store\r\n");
+                }
+                else
+                {
+                    response = ("200 OK", "image/jpeg", jpeg, "Cache-Control: no-store, no-cache\r\n");
+                }
+                return true;
+            }
+
+            if (path.Equals("/ios/api/monitor/touch", StringComparison.OrdinalIgnoreCase))
+            {
+                int.TryParse(queryParams.TryGetValue("m", out string sm) ? sm : "0", out int monIdx);
+                double.TryParse(queryParams.TryGetValue("nx", out string snx) ? snx : "0.5", System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double nx);
+                double.TryParse(queryParams.TryGetValue("ny", out string sny) ? sny : "0.5", System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double ny);
+                string act = queryParams.TryGetValue("act", out string sa) ? sa : "click";
+                HandleMonitorTouch(monIdx, nx, ny, act);
+                response = ("200 OK", "application/json", Encoding.UTF8.GetBytes("{\"ok\":true}"), "Cache-Control: no-store\r\n");
                 return true;
             }
 
@@ -207,6 +278,52 @@ namespace OpenPixel.Services
 
             response = ("404 Not Found", "text/plain", Encoding.UTF8.GetBytes("Not found"), "");
             return true;
+        }
+
+        // The notch shows "Live" from PairedDeckDevices[].LastSeenMs. The iPhone web
+        // app used its own token list, so the phone worked but the notch stayed on
+        // "Waiting" and no phone was listed. The first pair adds the phone to the
+        // same paired list, and every later request marks it as seen.
+        private static void MarkIosDeviceActive(GlobalAppState state, string token, string remoteIp)
+        {
+            if (state == null) return;
+            bool local = remoteIp == "127.0.0.1" || remoteIp == "::1" || remoteIp == "::ffff:127.0.0.1";
+            if (string.IsNullOrWhiteSpace(token) && local) return;
+            string useToken = string.IsNullOrWhiteSpace(token) ? "local-console" : token;
+            bool added = false;
+            long now = ConfigManager.GetTickMs();
+            lock (state.SyncRoot)
+            {
+                PairedDeckDevice dev = null;
+                foreach (PairedDeckDevice d in state.PairedDeckDevices)
+                {
+                    if (d != null && !string.IsNullOrEmpty(d.AuthToken) && d.AuthToken == useToken) { dev = d; break; }
+                }
+                if (dev == null)
+                {
+                    dev = new PairedDeckDevice
+                    {
+                        DeviceId = Guid.NewGuid().ToString("N"),
+                        DeviceName = "iPhone",
+                        Model = "iPhone",
+                        OsVersion = "iOS web app",
+                        AppVersion = "web",
+                        IpAddress = remoteIp ?? "",
+                        KeyFingerprint = "",
+                        AuthToken = useToken,
+                        PairedAtMs = now
+                    };
+                    state.PairedDeckDevices.Add(dev);
+                    added = true;
+                }
+                dev.LastSeenMs = now;
+                if (!string.IsNullOrWhiteSpace(remoteIp)) dev.IpAddress = remoteIp;
+            }
+            if (added)
+            {
+                try { LocalNetworkServers.SavePairedDevices(state); } catch { }
+            }
+            WindowsSystemHooks.RequestUiWake();
         }
 
         private static bool HandleOtpOrNotify(GlobalAppState state, string sender, string source, string text, bool isOtp)
@@ -288,6 +405,8 @@ namespace OpenPixel.Services
             switch (cmd)
             {
                 // Media
+                // A cheap no-op: the phone uses it to prove it is still connected.
+                case "ping": break;
                 case "playpause": WindowsSystemHooks.MediaTogglePlayPause(state); break;
                 case "prev": WindowsSystemHooks.MediaPreviousTrack(state); break;
                 case "next": WindowsSystemHooks.MediaNextTrack(state); break;
@@ -1282,6 +1401,9 @@ namespace OpenPixel.Services
       <div class="forget-btn pressable" id="btnForgetPc" onclick="confirmForgetPc()"></div>
 
       <div class="glass-card">
+        <div style="display:flex;gap:8px;margin-bottom:8px">
+          <button class="btn-primary-full pressable" style="margin-top:0;flex:1;background:linear-gradient(135deg,#38bdf8,#6366f1);color:#fff" onclick="window.location.href='/ios/monitor?tok='+encodeURIComponent(TOK)">Use Phone as Second Monitor</button>
+        </div>
         <div style="display:flex;gap:8px;margin-bottom:8px">
           <button class="btn-primary-full pressable" style="margin-top:0;flex:1" id="btnWakePc" onclick="wakePcInfo()"></button>
         </div>
@@ -2431,6 +2553,199 @@ setInterval(pollState, 1000);
 </body>
 </html>
 """;
+        }
+
+        private static ImageCodecInfo? _jpegEncoder;
+
+        [DllImport("user32.dll")]
+        private static extern bool SetCursorPos(int x, int y);
+
+        [DllImport("user32.dll")]
+        private static extern void mouse_event(uint dwFlags, int dx, int dy, int dwData, UIntPtr dwExtraInfo);
+
+        private static byte[] CaptureMonitorFrameJpeg(int monitorIndex, int maxWidth, int quality)
+        {
+            try
+            {
+                Screen[] screens = Screen.AllScreens;
+                if (screens.Length == 0) return Array.Empty<byte>();
+                Rectangle b = screens[Math.Clamp(monitorIndex, 0, screens.Length - 1)].Bounds;
+                if (b.Width <= 0 || b.Height <= 0) return Array.Empty<byte>();
+
+                int outW = b.Width > maxWidth ? maxWidth : b.Width;
+                int outH = Math.Max(1, (int)Math.Round(b.Height * (outW / (double)b.Width)));
+
+                using var full = new Bitmap(b.Width, b.Height, PixelFormat.Format24bppRgb);
+                using (var gf = Graphics.FromImage(full))
+                {
+                    gf.CopyFromScreen(b.Left, b.Top, 0, 0, new Size(b.Width, b.Height), CopyPixelOperation.SourceCopy);
+                }
+
+                Bitmap toEncode = full;
+                Bitmap? scaled = null;
+                try
+                {
+                    if (outW != b.Width || outH != b.Height)
+                    {
+                        scaled = new Bitmap(outW, outH, PixelFormat.Format24bppRgb);
+                        using var gs = Graphics.FromImage(scaled);
+                        gs.InterpolationMode = InterpolationMode.Low;
+                        gs.CompositingQuality = CompositingQuality.HighSpeed;
+                        gs.DrawImage(full, 0, 0, outW, outH);
+                        toEncode = scaled;
+                    }
+
+                    _jpegEncoder ??= Array.Find(ImageCodecInfo.GetImageEncoders(), c => c.MimeType == "image/jpeg");
+                    using var ms = new MemoryStream(65536);
+                    if (_jpegEncoder != null)
+                    {
+                        using var ep = new EncoderParameters(1);
+                        ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)quality);
+                        toEncode.Save(ms, _jpegEncoder, ep);
+                    }
+                    else
+                    {
+                        toEncode.Save(ms, ImageFormat.Jpeg);
+                    }
+                    return ms.ToArray();
+                }
+                finally
+                {
+                    scaled?.Dispose();
+                }
+            }
+            catch
+            {
+                return Array.Empty<byte>();
+            }
+        }
+
+        private static void HandleMonitorTouch(int monitorIndex, double nx, double ny, string act)
+        {
+            try
+            {
+                Screen[] screens = Screen.AllScreens;
+                if (screens.Length == 0) return;
+                Rectangle b = screens[Math.Clamp(monitorIndex, 0, screens.Length - 1)].Bounds;
+                int x = b.Left + (int)Math.Round(Math.Clamp(nx, 0.0, 1.0) * (b.Width - 1));
+                int y = b.Top + (int)Math.Round(Math.Clamp(ny, 0.0, 1.0) * (b.Height - 1));
+                SetCursorPos(x, y);
+                if (act.Equals("click", StringComparison.OrdinalIgnoreCase))
+                {
+                    mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero);
+                    mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero);
+                }
+                else if (act.Equals("rclick", StringComparison.OrdinalIgnoreCase))
+                {
+                    mouse_event(0x0008, 0, 0, 0, UIntPtr.Zero);
+                    mouse_event(0x0010, 0, 0, 0, UIntPtr.Zero);
+                }
+            }
+            catch { }
+        }
+
+        private static string BuildMonitorHtml(string tok)
+        {
+            string safeTok = (tok ?? "").Replace("\\", "\\\\").Replace("'", "\\'");
+            return @"<!doctype html>
+<html lang='en'>
+<head>
+<meta charset='utf-8'>
+<meta name='viewport' content='width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover'>
+<meta name='apple-mobile-web-app-capable' content='yes'>
+<meta name='apple-mobile-web-app-status-bar-style' content='black-translucent'>
+<title>OpenPixel Second Monitor</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
+html,body{width:100%;height:100%;background:#050608;color:#f5f5f7;font-family:-apple-system,BlinkMacSystemFont,'SF Pro Display','Segoe UI',sans-serif;overflow:hidden;user-select:none}
+#stage{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:#000}
+#screenImg{max-width:100%;max-height:100%;width:100%;height:100%;object-fit:contain;touch-action:none}
+#bar{position:fixed;top:max(10px,env(safe-area-inset-top));left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:6px;padding:6px 10px;border-radius:999px;background:rgba(16,18,24,.78);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);border:1px solid rgba(255,255,255,.16);z-index:20;transition:opacity .25s ease}
+#bar.hidden{opacity:0;pointer-events:none}
+.btn{background:rgba(255,255,255,.12);color:#fff;border:0;border-radius:999px;padding:6px 11px;font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap}
+.btn.on{background:#30d158;color:#08120c}
+select.btn{appearance:none;padding-right:12px}
+#fps{font-size:11px;color:rgba(255,255,255,.72);font-variant-numeric:tabular-nums;padding:0 4px}
+#toggleBar{position:fixed;bottom:max(10px,env(safe-area-inset-bottom));right:12px;width:34px;height:34px;border-radius:50%;background:rgba(16,18,24,.55);color:#fff;border:1px solid rgba(255,255,255,.18);font-size:14px;z-index:21}
+</style>
+</head>
+<body>
+<div id='stage'><img id='screenImg' alt='PC Display'></div>
+<div id='bar'>
+  <button class='btn' onclick=""window.location.href='/ios?tok='+encodeURIComponent(TOK)"">Deck</button>
+  <select class='btn' id='monSel' onchange='monIdx=+this.value'></select>
+  <button class='btn' id='qualBtn' onclick='toggleQual()'>Smooth</button>
+  <button class='btn on' id='touchBtn' onclick='toggleTouch()'>Touch</button>
+  <button class='btn' onclick='goFs()'>Full</button>
+  <span id='fps'>-- fps</span>
+</div>
+<button id='toggleBar' onclick=""document.getElementById('bar').classList.toggle('hidden')"">&#8943;</button>
+<script>
+const TOK = '" + safeTok + @"';
+let monIdx = 0, sharp = false, touchOn = true, running = true;
+let frames = 0, lastFpsAt = performance.now(), prevObjUrl = null;
+const img = document.getElementById('screenImg');
+const fpsEl = document.getElementById('fps');
+
+async function loadMonitors(){
+  try{
+    const r = await fetch('/ios/api/monitor/list?tok='+encodeURIComponent(TOK));
+    const d = await r.json();
+    const sel = document.getElementById('monSel');
+    sel.innerHTML = '';
+    (d.monitors||[]).forEach(m=>{
+      const o = document.createElement('option');
+      o.value = m.id; o.textContent = m.name;
+      sel.appendChild(o);
+    });
+  }catch(e){}
+}
+function toggleQual(){ sharp=!sharp; document.getElementById('qualBtn').textContent=sharp?'Sharp':'Smooth'; }
+function toggleTouch(){ touchOn=!touchOn; const b=document.getElementById('touchBtn'); b.classList.toggle('on',touchOn); }
+function goFs(){
+  const el = document.documentElement;
+  if(!document.fullscreenElement && el.requestFullscreen) el.requestFullscreen().catch(()=>{});
+  else if(document.exitFullscreen) document.exitFullscreen().catch(()=>{});
+}
+async function loop(){
+  while(running){
+    try{
+      const w = sharp ? 1600 : 1120;
+      const q = sharp ? 80 : 62;
+      const resp = await fetch(`/ios/api/monitor/frame?m=${monIdx}&w=${w}&q=${q}&tok=${encodeURIComponent(TOK)}&t=${Date.now()}`);
+      if(resp.ok){
+        const blob = await resp.blob();
+        const url = URL.createObjectURL(blob);
+        img.src = url;
+        if(prevObjUrl) URL.revokeObjectURL(prevObjUrl);
+        prevObjUrl = url;
+        frames++;
+        const now = performance.now();
+        if(now - lastFpsAt >= 1000){
+          fpsEl.textContent = Math.round(frames * 1000 / (now - lastFpsAt)) + ' fps';
+          frames = 0; lastFpsAt = now;
+        }
+      } else {
+        await new Promise(r=>setTimeout(r,250));
+      }
+    }catch(e){
+      await new Promise(r=>setTimeout(r,350));
+    }
+  }
+}
+img.addEventListener('click', e=>{
+  if(!touchOn) return;
+  const r = img.getBoundingClientRect();
+  const nx = Math.max(0, Math.min(1, (e.clientX - r.left) / Math.max(1, r.width)));
+  const ny = Math.max(0, Math.min(1, (e.clientY - r.top) / Math.max(1, r.height)));
+  fetch(`/ios/api/monitor/touch?m=${monIdx}&nx=${nx.toFixed(4)}&ny=${ny.toFixed(4)}&act=click&tok=${encodeURIComponent(TOK)}`).catch(()=>{});
+});
+if('wakeLock' in navigator){ navigator.wakeLock.request('screen').catch(()=>{}); }
+loadMonitors();
+loop();
+</script>
+</body>
+</html>";
         }
     }
 }

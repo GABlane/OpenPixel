@@ -613,6 +613,71 @@ public final class PinnedDeckClient {
         authedCall("POST", "/deck/mode?a=" + URLEncoder.encode(action, "UTF-8"));
     }
 
+    /** Live JPEG frame of one PC monitor for the Second Screen view. */
+    public byte[] fetchScreenFrame(int monitor, int quality) throws Exception {
+        if (!store.isPaired()) throw new IllegalStateException("Not paired");
+        String path = "/deck/screen/frame?mon=" + Math.max(0, monitor)
+                + "&q=" + Math.max(30, Math.min(80, quality))
+                + "&token=" + URLEncoder.encode(store.getToken(), "UTF-8");
+        return requestBytes(path);
+    }
+
+    /** Number of displays on the PC, so the phone can offer a display switcher. */
+    public int fetchScreenMonitorCount() throws Exception {
+        JSONObject o = new JSONObject(authedCall("GET", "/deck/screen/info"));
+        JSONArray arr = o.optJSONArray("monitors");
+        return arr == null ? 1 : Math.max(1, arr.length());
+    }
+
+    public void sendScreenText(String text) throws Exception {
+        authedCall("POST", "/deck/screen/input?type=text&text="
+                + URLEncoder.encode(text == null ? "" : text, "UTF-8"));
+    }
+
+    /** Low-latency pointer input on the existing authenticated UDP fast path. */
+    public void sendScreenUdp(String payload) {
+        sendPadUdp("screen|" + payload);
+    }
+
+    private byte[] requestBytes(String pathAndQuery) throws Exception {
+        String pinnedFp = PairingUriParser.normalizeFingerprint(store.getCertFingerprint());
+        try {
+            return requestBytesRaw(store.getPcIp(), store.getTlsPort(), pathAndQuery, pinnedFp);
+        } catch (SecurityException se) {
+            throw se;
+        } catch (Exception netEx) {
+            if (rediscoverPcIp()) {
+                return requestBytesRaw(store.getPcIp(), store.getTlsPort(), pathAndQuery, pinnedFp);
+            }
+            throw netEx;
+        }
+    }
+
+    private byte[] requestBytesRaw(String ip, int port, String pathAndQuery, String expectedFp) throws Exception {
+        URL url = new URL("https://" + ip + ":" + port + pathAndQuery);
+        HttpsURLConnection conn = (HttpsURLConnection) url.openConnection();
+        conn.setSSLSocketFactory(getOrBuildPinnedSocketFactory(expectedFp, null));
+        conn.setHostnameVerifier(LAN_HOST_VERIFIER);
+        conn.setConnectTimeout(2500);
+        conn.setReadTimeout(5000);
+        conn.setRequestMethod("GET");
+        conn.setDoInput(true);
+        int code = conn.getResponseCode();
+        InputStream is = (code >= 200 && code < 300) ? conn.getInputStream() : conn.getErrorStream();
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        if (is != null) {
+            byte[] buf = new byte[8192];
+            int r;
+            while ((r = is.read(buf)) > 0) bos.write(buf, 0, r);
+        }
+        conn.disconnect();
+        byte[] data = bos.toByteArray();
+        if (code < 200 || code >= 300) {
+            throw new IllegalStateException("HTTP " + code + ": " + new String(data, StandardCharsets.UTF_8));
+        }
+        return data;
+    }
+
     public boolean sendWakeUdp() {
         if (!store.isPaired()) return false;
         String ip = store.getPcIp();
