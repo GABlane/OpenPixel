@@ -2855,9 +2855,11 @@ namespace OpenPixel.UI
                             if (string.IsNullOrWhiteSpace(statusLine))
                             {
                                 if (AutoUpdater.IsBusy) statusLine = "Working\u2026";
-                                else if (string.IsNullOrEmpty(latestTag)) statusLine = string.IsNullOrEmpty(AutoUpdater.LastError)
-                                    ? "Reading releases\u2026"
-                                    : AutoUpdater.LastError;
+                                else if (string.IsNullOrEmpty(latestTag)) statusLine = !string.IsNullOrEmpty(AutoUpdater.LastError)
+                                    ? AutoUpdater.LastError
+                                    : AutoUpdater.ReleasesChecked
+                                        ? $"No releases published on {AutoUpdater.Repository} yet. Nothing installs by itself."
+                                        : "Reading releases\u2026";
                                 else if (AutoUpdater.IsNewerVersion(latestTag, AutoUpdater.CurrentVersion)) statusLine = latestTag + " is available to download.";
                                 else if (s.AutoUpdateEnabled) statusLine = "You are on the newest release. Auto-update is on.";
                                 else statusLine = "You are on the newest release. Nothing installs by itself.";
