@@ -6,7 +6,6 @@ using System.Net;
 using System.Net.Http;
 using System.Text.Json;
 using System.Threading.Tasks;
-using Microsoft.Win32;
 using OpenPixel.Core;
 
 namespace OpenPixel.Services
@@ -181,35 +180,10 @@ namespace OpenPixel.Services
         }
 
         // Windows %USERPROFILE%\.claude, then ~/.claude in every registered WSL distro.
-        // \\wsl.localhost\ cannot be listed, so distro names come from the registry.
         private static IEnumerable<string> CandidateClaudeDirs()
         {
             yield return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude");
-
-            var distros = new List<string>();
-            try
-            {
-                using RegistryKey lxss = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Lxss");
-                if (lxss != null)
-                {
-                    foreach (string id in lxss.GetSubKeyNames())
-                    {
-                        using RegistryKey d = lxss.OpenSubKey(id);
-                        if (d?.GetValue("DistributionName") is string name && name.Length > 0) distros.Add(name);
-                    }
-                }
-            }
-            catch { }
-
-            foreach (string distro in distros)
-            {
-                string root = @"\\wsl.localhost\" + distro;
-                string[] homes;
-                try { homes = Directory.GetDirectories(Path.Combine(root, "home")); }
-                catch { continue; } // distro not running or not reachable
-                foreach (string home in homes) yield return Path.Combine(home, ".claude");
-                yield return Path.Combine(root, "root", ".claude");
-            }
+            foreach (string dir in WslPaths.HomeFolders(WslPaths.RegisteredDistros(), ".claude")) yield return dir;
         }
 
         public static string ResetsIn(DateTime resetsUtc, DateTime nowUtc)
