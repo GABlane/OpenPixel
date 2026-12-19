@@ -2866,12 +2866,16 @@ namespace OpenPixel.UI
         private readonly Label _empty;
         private readonly Color _fg, _muted, _accent, _rowHover, _field, _tint, _solidBg;
         private int _hoverIndex = -1;
-        // Blurred copy of the whole virtual screen, taken once before the window is
-        // shown so it can never contain the window itself. Stored small (1/BlurScale)
-        // and stretched on paint, which is also what makes it soft.
+        // Blurred copy of what is behind the window: the whole virtual screen before the
+        // window is shown, then the area around it, refreshed live. Stored small
+        // (1/BlurScale) and stretched on paint, which is also what makes it soft.
         private Bitmap _backdrop;
         private Rectangle _backdropScreen;
         private const int BlurScale = 10;
+        private const int GlassMargin = 120; // captured beyond the window so a short drag stays covered
+        private readonly System.Windows.Forms.Timer _glassTimer = new() { Interval = 1000 };
+        private readonly System.Windows.Forms.Timer _glassCapture = new() { Interval = 40 };
+        private long _backdropHash;
         private int _editIndex = -1;
 
         private const int RowH = 38;
@@ -2933,7 +2937,26 @@ namespace OpenPixel.UI
                 using var path = RoundRect(new Rectangle(0, 0, Width - 1, Height - 1), 11);
                 pe.Graphics.DrawPath(pen, path);
             };
-            LocationChanged += (_, _) => Invalidate(true); // keep the glass aligned while dragging
+            LocationChanged += (_, _) =>
+            {
+                Invalidate(true); // keep the glass aligned while dragging
+                // Moved past the captured margin: refresh now instead of at the next tick.
+                if (_backdrop != null && !_backdropScreen.Contains(Bounds)) ArmGlassCapture();
+            };
+
+            // Live glass: about once a second the window is briefly excluded from screen
+            // capture (WDA_EXCLUDEFROMCAPTURE) so the area behind it can be grabbed without
+            // the window itself, then made capturable again for screenshots.
+            _glassTimer.Tick += (_, _) =>
+            {
+                if (Visible && WindowState != FormWindowState.Minimized) ArmGlassCapture();
+            };
+            _glassCapture.Tick += (_, _) =>
+            {
+                _glassCapture.Stop();
+                try { CaptureAroundWindow(); }
+                finally { SetCaptureExcluded(false); }
+            };
             HandleCreated += (_, _) =>
             {
                 try { Region = Region.FromHrgn(CreateRoundRectRgn(0, 0, Width + 1, Height + 1, 22, 22)); } catch { }
@@ -3045,6 +3068,7 @@ namespace OpenPixel.UI
 
             Shown += (_, _) =>
             {
+                _glassTimer.Start();
                 try { Rendering.Win32Layered.SetForegroundWindow(Handle); } catch { }
                 Activate();
                 _entry.Focus();
@@ -3052,6 +3076,8 @@ namespace OpenPixel.UI
             FormClosed += (_, _) =>
             {
                 if (_shared == this) _shared = null;
+                _glassTimer.Dispose();
+                _glassCapture.Dispose();
                 _backdrop?.Dispose();
                 _backdrop = null;
             };
@@ -3293,6 +3319,74 @@ namespace OpenPixel.UI
                 _backdrop?.Dispose();
                 _backdrop = null;
             }
+        }
+
+        private void ArmGlassCapture()
+        {
+            if (_glassCapture.Enabled || !IsHandleCreated) return;
+            SetCaptureExcluded(true);
+            _glassCapture.Start(); // give DWM a couple of frames to apply the exclusion
+        }
+
+        private void SetCaptureExcluded(bool excluded)
+        {
+            if (!IsHandleCreated) return;
+            bool keepHidden = _state.Settings.HideFromScreenshots;
+            try
+            {
+                Rendering.Win32Layered.SetWindowDisplayAffinity(Handle,
+                    excluded || keepHidden ? Rendering.Win32Layered.WDA_EXCLUDEFROMCAPTURE : Rendering.Win32Layered.WDA_NONE);
+            }
+            catch { }
+        }
+
+        private void CaptureAroundWindow()
+        {
+            Rectangle area = Rectangle.Intersect(Rectangle.Inflate(Bounds, GlassMargin, GlassMargin), SystemInformation.VirtualScreen);
+            if (area.Width < 16 || area.Height < 16) return;
+            try
+            {
+                Bitmap small;
+                using (var raw = new Bitmap(area.Width, area.Height, PixelFormat.Format32bppRgb))
+                {
+                    using (var g = Graphics.FromImage(raw))
+                        g.CopyFromScreen(area.Location, Point.Empty, area.Size);
+                    small = new Bitmap(Math.Max(8, area.Width / BlurScale), Math.Max(8, area.Height / BlurScale), PixelFormat.Format32bppRgb);
+                    using var gs = Graphics.FromImage(small);
+                    gs.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    gs.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    gs.DrawImage(raw, new Rectangle(0, 0, small.Width, small.Height));
+                }
+                BoxBlur(small, 3);
+                BoxBlur(small, 3);
+
+                // Repaint only when what is behind actually changed, so a still desktop costs nothing.
+                long hash = HashBitmap(small) ^ ((long)area.X << 32) ^ ((long)area.Y << 16) ^ area.Width;
+                if (hash == _backdropHash && _backdrop != null) { small.Dispose(); return; }
+                _backdropHash = hash;
+                Bitmap old = _backdrop;
+                _backdrop = small;
+                _backdropScreen = area;
+                old?.Dispose();
+                Invalidate(true);
+            }
+            catch { }
+        }
+
+        private static long HashBitmap(Bitmap bmp)
+        {
+            var rect = new Rectangle(0, 0, bmp.Width, bmp.Height);
+            BitmapData data = bmp.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
+            try
+            {
+                byte[] buf = new byte[data.Stride * bmp.Height];
+                Marshal.Copy(data.Scan0, buf, 0, buf.Length);
+                long h = unchecked((long)1469598103934665603);
+                // Ignore the low bits so blur noise and dithering do not count as a change.
+                for (int i = 0; i < buf.Length; ++i) h = unchecked((h ^ (buf[i] >> 3)) * 1099511628211);
+                return h;
+            }
+            finally { bmp.UnlockBits(data); }
         }
 
         private static void BoxBlur(Bitmap bmp, int radius)
