@@ -578,6 +578,7 @@ namespace OpenPixel.UI
             "friends" => "users",
             "github" => "github",
             "aiusage" => "activity",
+            "duet" => "sparkles",
             "quote" => "quote",
             "countdown" => "hourglass",
             _ => "layout-grid"
@@ -601,6 +602,7 @@ namespace OpenPixel.UI
             "friends" => "Online friends",
             "github" => "GitHub",
             "aiusage" => "AI usage",
+            "duet" => "Claude Duet",
             "quote" => "Daily quote",
             "countdown" => "Countdown",
             _ => wid ?? "Widget"
@@ -4895,6 +4897,25 @@ namespace OpenPixel.UI
                     }
                     Bar(t.Y + 27, "5h", u.PlanSessionPct);
                     Bar(t.Y + 47, "Week", u.PlanWeekPct);
+                    break;
+                }
+
+                case "duet":
+                {
+                    // Duet has no public API, so the tile is a launcher: claude.ai/duet opens in the
+                    // built-in web window, whose WebView2 profile keeps the claude.ai sign-in.
+                    float icx = t.X + 26, icy = t.Y + t.Height * 0.5f;
+                    r.FillCircle(icx, icy, 15.0f, Color.FromArgb(46, theme.Accent.R, theme.Accent.G, theme.Accent.B));
+                    r.DrawLucideIcon("sparkles", icx, icy, 15.0f, theme.Accent, 1.7f);
+                    r.DrawTextStr("Claude Duet", new RectangleF(t.X + 48, icy - 17, t.Width - 56, 17), 10.6f, true, theme.TextPrimary);
+                    r.DrawTextStr("Briefs, tasks & reviews", new RectangleF(t.X + 48, icy + 1, t.Width - 56, 15), 8.6f, false, theme.TextMuted);
+                    r.AddHitRegion("w-duet-open", t, () =>
+                    {
+                        state.CurrentWebDrawerTitle = "Claude Duet";
+                        state.CurrentWebDrawerUrl = "https://claude.ai/duet";
+                        state.WebDrawerVisible = true;
+                        AuxiliaryWindows.UpdateDrawers(state);
+                    });
                     break;
                 }
 
