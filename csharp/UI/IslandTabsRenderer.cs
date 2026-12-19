@@ -576,6 +576,7 @@ namespace OpenPixel.UI
             "todo" => "check-square",
             "photos" => "image",
             "friends" => "users",
+            "github" => "github",
             "quote" => "quote",
             "countdown" => "hourglass",
             _ => "layout-grid"
@@ -597,6 +598,7 @@ namespace OpenPixel.UI
             "todo" => "To-Do",
             "photos" => "Photos",
             "friends" => "Online friends",
+            "github" => "GitHub",
             "quote" => "Daily quote",
             "countdown" => "Countdown",
             _ => wid ?? "Widget"
@@ -4434,6 +4436,7 @@ namespace OpenPixel.UI
                 "countdown" => WidgetType.Countdown,
                 "quote" => WidgetType.DailyQuote,
                 "friends" => WidgetType.OnlineFriends,
+                "github" => WidgetType.GitHubGraph,
                 _ => WidgetType.DayClock
             };
 
@@ -4871,6 +4874,25 @@ namespace OpenPixel.UI
                             ? "Discord · Xbox · Steam" : state.OnlineFriends.StatusNote;
                         r.DrawTextStr(why, new RectangleF(t.X + 14, t.Y + 33, t.Width - 24, 16), 9.0f, false, theme.TextMuted);
                     }
+                    break;
+                }
+
+                case "github":
+                {
+                    GitHubService.EnsureFresh(state);
+                    r.DrawLucideIcon("github", t.X + 21, t.Y + 20, 15.0f, theme.TextMuted);
+                    if (!state.GitHub.HasData)
+                    {
+                        string why = string.IsNullOrWhiteSpace(state.Settings.GitHubUsername) ? "Set a username in the GitHub tab"
+                            : state.GitHub.Loading ? "Loading…" : state.GitHub.Error;
+                        r.DrawTextStr("GitHub", new RectangleF(t.X + 34, t.Y + 11, t.Width - 42, 18), 10.6f, true, theme.TextPrimary);
+                        r.DrawTextStr(why, new RectangleF(t.X + 14, t.Y + 33, t.Width - 24, 16), 9.0f, false, theme.TextMuted);
+                        break;
+                    }
+                    r.DrawTextStr($"{state.GitHub.Total:N0} in {state.GitHub.SelectedYear}",
+                        new RectangleF(t.X + 34, t.Y + 11, t.Width - 42, 18), 10.6f, true, theme.TextPrimary);
+                    r.DrawTextStr($"{state.GitHub.Today} today · {state.GitHub.CurrentStreak} day streak",
+                        new RectangleF(t.X + 14, t.Y + 33, t.Width - 24, 16), 9.0f, false, theme.TextMuted);
                     break;
                 }
 

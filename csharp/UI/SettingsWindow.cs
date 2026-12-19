@@ -3528,6 +3528,7 @@ namespace OpenPixel.UI
                 ("countdown",   "Countdown",     "Live countdown to your next reminder or milestone.", WidgetType.Countdown),
                 ("quote",       "Daily quote",   "Minimal aesthetic quote card — click to cycle.", WidgetType.DailyQuote),
                 ("friends",     "Online friends","Live online friends across Discord, Xbox, and Steam.", WidgetType.OnlineFriends),
+                ("github",      "GitHub",        "Your contribution graph, totals and streaks for the year.", WidgetType.GitHubGraph),
                 ("stocks",      "Stocks",       "Price, day change and a trend line, with high and low alerts.", WidgetType.StockPrices),
                 ("calendar",   "Today",        "The date and current week.",                       WidgetType.Calendar),
                 ("focus",      "Focus timer",  "A Pomodoro timer you start on the island.",        WidgetType.FocusTimer),

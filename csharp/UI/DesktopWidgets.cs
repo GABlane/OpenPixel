@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Globalization;
 using System.IO;
 using System.Management;
 using System.Runtime.InteropServices;
@@ -144,6 +145,7 @@ namespace OpenPixel.UI
             WidgetType.Countdown => 236,
             WidgetType.DailyQuote => 286,
             WidgetType.OnlineFriends => 296,
+            WidgetType.GitHubGraph => 480,
             WidgetType.MinimalClock => 260,
             WidgetType.VinylPlayer => 292,
             WidgetType.AlbumCard => 196,
@@ -171,6 +173,7 @@ namespace OpenPixel.UI
             WidgetType.Countdown => 112,
             WidgetType.DailyQuote => 114,
             WidgetType.OnlineFriends => 196,
+            WidgetType.GitHubGraph => 188,
             WidgetType.MinimalClock => 116,
             WidgetType.VinylPlayer => 116,
             WidgetType.AlbumCard => 196,
@@ -265,6 +268,9 @@ namespace OpenPixel.UI
                     => minute + ":" + DateTime.Now.Second + ":" + look,
                 WidgetType.NowPlaying or WidgetType.DayClock
                     => minute + ":" + look + ":" + mediaKey,
+                // Repaint as soon as a fetch starts or lands, not at the next minute.
+                WidgetType.GitHubGraph
+                    => minute + ":" + look + ":" + _state.GitHub.FetchedMs + ":" + _state.GitHub.Loading + ":" + _state.GitHub.SelectedYear,
                 _ => minute + ":" + look
             };
             if (key == _lastRefreshKey) return;
@@ -438,6 +444,7 @@ namespace OpenPixel.UI
                     case WidgetType.Countdown: DrawCountdown(now, ink, muted, accent); break;
                     case WidgetType.DailyQuote: DrawDailyQuote(ink, muted, accent); break;
                     case WidgetType.OnlineFriends: DrawOnlineFriends(ink, muted, faint, accent); break;
+                    case WidgetType.GitHubGraph: DrawGitHubGraph(ink, muted, accent); break;
                 }
                 return true;
             }
@@ -648,6 +655,7 @@ namespace OpenPixel.UI
                     case WidgetType.Countdown: DrawCountdown(now, ink, muted, accent); break;
                     case WidgetType.DailyQuote: DrawDailyQuote(ink, muted, accent); break;
                     case WidgetType.OnlineFriends: DrawOnlineFriends(ink, muted, faint, accent); break;
+                    case WidgetType.GitHubGraph: DrawGitHubGraph(ink, muted, accent); break;
                     case WidgetType.CustomTile: DrawCustomTile(ink, muted, faint, accent); break;
                     default: DrawPcStats(ink, muted, faint); break;
                 }
@@ -669,6 +677,7 @@ namespace OpenPixel.UI
                         WidgetType.NetSpeed => "Net Speed",
                         WidgetType.DailyQuote => "Daily Quote",
                         WidgetType.OnlineFriends => "Online Friends",
+                        WidgetType.GitHubGraph => "GitHub",
                         WidgetType.MinimalClock => "Minimal Clock",
                         WidgetType.VinylPlayer => "Vinyl Player",
                         WidgetType.AlbumCard => "Album Cover",
@@ -2121,6 +2130,88 @@ namespace OpenPixel.UI
             }
         }
 
+        // Desktop copy of the island GitHub panel: the four totals and the year grid,
+        // drawn by the same IslandTabsRenderer.DrawContributionGrid.
+        private void DrawGitHubGraph(Color ink, Color muted, Color accent)
+        {
+            GitHubService.EnsureFresh(_state);
+            float k = ScalePercent / 100.0f;
+            float pad = 14.0f * k;
+            float w = Width - pad * 2.0f;
+
+            string user, error;
+            bool loading, hasData;
+            int year, total, today, streak, longest;
+            long fetchedMs;
+            List<GitHubDay> days;
+            lock (_state.SyncRoot)
+            {
+                user = (_state.Settings.GitHubUsername ?? "").Trim();
+                if (user.Length == 0) user = _state.GitHub.Username ?? "";
+                error = _state.GitHub.Error ?? "";
+                loading = _state.GitHub.Loading;
+                hasData = _state.GitHub.HasData;
+                year = _state.GitHub.SelectedYear;
+                total = _state.GitHub.Total;
+                today = _state.GitHub.Today;
+                streak = _state.GitHub.CurrentStreak;
+                longest = _state.GitHub.LongestStreak;
+                fetchedMs = _state.GitHub.FetchedMs;
+                days = new List<GitHubDay>(_state.GitHub.Days);
+            }
+            if (year < 2008 || year > DateTime.Today.Year) year = DateTime.Today.Year;
+
+            // Header: title, @user · year, refresh
+            _renderer.DrawTextStr("GITHUB", new RectangleF(pad, pad, 60.0f * k, 16.0f * k), 8.6f * k, true, muted);
+            if (user.Length > 0)
+                _renderer.DrawTextStr("@" + user + " · " + year.ToString(CultureInfo.InvariantCulture),
+                    new RectangleF(pad + 52.0f * k, pad, w - 90.0f * k, 16.0f * k), 8.4f * k, false, accent);
+            var refR = new RectangleF(Width - pad - 22.0f * k, pad - 1.0f * k, 22.0f * k, 16.0f * k);
+            _renderer.FillRoundedRect(refR, 7.0f * k, Color.FromArgb(28, ink.R, ink.G, ink.B));
+            _renderer.DrawTextStr(loading ? "…" : "\u21BB", refR, 8.6f * k, true, ink, hAlign: StringAlignment.Center);
+            _renderer.AddHitRegion("dw-github-refresh", refR, () => GitHubService.EnsureFresh(_state, force: true));
+
+            if (!hasData)
+            {
+                string msg = user.Length == 0 ? "Set your GitHub username in the island's GitHub tab."
+                    : loading ? $"Loading {year} contributions for @{user}…"
+                    : error.Length > 0 ? error : "No contribution data yet.";
+                _renderer.DrawTextStr(msg, new RectangleF(pad, pad + 50.0f * k, w, 40.0f * k),
+                    9.6f * k, false, muted, hAlign: StringAlignment.Center, noWrap: false);
+                return;
+            }
+
+            // Stats row: total · today · day streak · longest
+            float statY = pad + 22.0f * k;
+            float colW = w / 4.0f;
+            string[] numbers = { total.ToString("N0", CultureInfo.InvariantCulture), today.ToString(CultureInfo.InvariantCulture),
+                streak.ToString(CultureInfo.InvariantCulture), longest.ToString(CultureInfo.InvariantCulture) };
+            string[] labels = { "total in " + year.ToString(CultureInfo.InvariantCulture), "today", "day streak", "longest" };
+            for (int i = 0; i < 4; i++)
+            {
+                float cx = pad + i * colW;
+                _renderer.DrawTextStr(numbers[i], new RectangleF(cx, statY, colW - 4.0f * k, 18.0f * k), 13.5f * k, true,
+                    i == 0 ? ink : accent, mono: true);
+                _renderer.DrawTextStr(labels[i], new RectangleF(cx, statY + 17.0f * k, colW - 4.0f * k, 12.0f * k), 7.6f * k, false, muted);
+            }
+
+            // Year grid; month labels need 15 dip above its top (the helper's units are unscaled dip).
+            bool light = ink.GetBrightness() < 0.5f;
+            float gridTop = statY + 34.0f * k + 15.0f;
+            float gridBottom = IslandTabsRenderer.DrawContributionGrid(_renderer, days, year, pad, gridTop, w,
+                10.0f * k, light, Color.FromArgb(150, muted.R, muted.G, muted.B));
+            string profile = "https://github.com/" + Uri.EscapeDataString(user);
+            _renderer.AddHitRegion("dw-github-grid", new RectangleF(pad, gridTop - 15.0f, w, gridBottom - gridTop + 15.0f),
+                () => GitHubService.OpenRepoUrl(profile));
+
+            string updated = fetchedMs > 0
+                ? "Updated " + Math.Max(0, (ConfigManager.GetTickMs() - fetchedMs) / 60000) + "m ago"
+                : "";
+            if (error.Length > 0) updated = error; // keeps the last good grid, explains why it is stale
+            _renderer.DrawTextStr(updated, new RectangleF(pad, gridBottom + 6.0f * k, w, 12.0f * k), 7.6f * k, false,
+                Color.FromArgb(150, muted.R, muted.G, muted.B), hAlign: StringAlignment.Far);
+        }
+
         private static void PromptFriendsKeys(GlobalAppState state)
         {
             string steamCurrent = CredentialStore.Read(FeatureCredentialTargets.SteamApiKey);
@@ -3026,6 +3117,7 @@ namespace OpenPixel.UI
                 WidgetType.Countdown => "Countdown",
                 WidgetType.DailyQuote => "Daily Quote",
                 WidgetType.OnlineFriends => "Online Friends",
+                WidgetType.GitHubGraph => "GitHub Graph",
                 WidgetType.CustomTile => "Custom Tile",
                 _ => _widget.WidgetType.ToString()
             };
