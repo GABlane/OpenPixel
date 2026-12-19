@@ -3534,6 +3534,7 @@ namespace OpenPixel.UI
                 ("github",      "GitHub",        "Your contribution graph, totals and streaks for the year.", WidgetType.GitHubGraph),
                 ("aiusage",     "AI usage",      "Claude session and weekly limits left, plus tokens used today and this week.", WidgetType.AiUsage),
                 ("duet",        "Claude Duet",   "Open Claude Duet from the island: briefs, tasks and drafts waiting for review.", null),
+                ("claudecode",  "Claude Code",   "Your Claude Code sessions on Windows and WSL: working, done or ready.", null),
                 ("stocks",      "Stocks",       "Price, day change and a trend line, with high and low alerts.", WidgetType.StockPrices),
                 ("calendar",   "Today",        "The date and current week.",                       WidgetType.Calendar),
                 ("focus",      "Focus timer",  "A Pomodoro timer you start on the island.",        WidgetType.FocusTimer),

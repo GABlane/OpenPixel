@@ -579,6 +579,7 @@ namespace OpenPixel.UI
             "github" => "github",
             "aiusage" => "activity",
             "duet" => "sparkles",
+            "claudecode" => "terminal",
             "quote" => "quote",
             "countdown" => "hourglass",
             _ => "layout-grid"
@@ -603,6 +604,7 @@ namespace OpenPixel.UI
             "github" => "GitHub",
             "aiusage" => "AI usage",
             "duet" => "Claude Duet",
+            "claudecode" => "Claude Code",
             "quote" => "Daily quote",
             "countdown" => "Countdown",
             _ => wid ?? "Widget"
@@ -4897,6 +4899,37 @@ namespace OpenPixel.UI
                     }
                     Bar(t.Y + 27, "5h", u.PlanSessionPct);
                     Bar(t.Y + 47, "Week", u.PlanWeekPct);
+                    break;
+                }
+
+                case "claudecode":
+                {
+                    var sessions = ClaudeCodeSessions.Snapshot();
+                    int busy = sessions.FindAll(x => x.IsBusy).Count;
+                    r.DrawTextStr("Claude Code", new RectangleF(t.X + 12, t.Y + 8, t.Width - 60, 17), 10.6f, true, theme.TextPrimary);
+                    r.DrawTextStr(sessions.Count == 0 ? "" : busy > 0 ? $"{busy} working" : "all ready",
+                        new RectangleF(t.X + 12, t.Y + 8, t.Width - 24, 17), 8.6f, false, theme.TextMuted, hAlign: StringAlignment.Far);
+                    if (sessions.Count == 0)
+                    {
+                        r.DrawTextStr("No sessions running", new RectangleF(t.X + 12, t.Y + 32, t.Width - 24, 16), 9.0f, false, theme.TextMuted);
+                        break;
+                    }
+                    float ry = t.Y + 30;
+                    for (int i = 0; i < Math.Min(2, sessions.Count) && ry + 16 <= t.Bottom - 4; ++i, ry += 21)
+                    {
+                        var se = sessions[i];
+                        // Blue = working, green = just finished, grey = ready, amber = anything else.
+                        Color dot = se.IsBusy ? Color.FromArgb(255, 90, 160, 255)
+                            : se.JustFinished ? Color.FromArgb(255, 48, 209, 88)
+                            : se.IsIdle ? Color.FromArgb(200, theme.TextMuted.R, theme.TextMuted.G, theme.TextMuted.B)
+                            : Color.FromArgb(255, 255, 190, 40);
+                        r.FillCircle(t.X + 17, ry + 8, 4.0f, dot);
+                        string label = se.IsBusy ? "working" : se.JustFinished ? "done" : se.IsIdle ? "ready" : se.Status;
+                        string ago = ClaudeCodeSessions.Ago(se.SinceUtc);
+                        r.DrawTextStr(se.Name, new RectangleF(t.X + 28, ry, t.Width - 108, 16), 9.2f, se.IsBusy || se.JustFinished, theme.TextPrimary);
+                        r.DrawTextStr(ago.Length > 0 ? $"{label} · {ago}" : label,
+                            new RectangleF(t.Right - 82, ry, 70, 16), 8.4f, false, theme.TextMuted, hAlign: StringAlignment.Far);
+                    }
                     break;
                 }
 
