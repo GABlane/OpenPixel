@@ -113,18 +113,20 @@ namespace OpenPixel.UI
             _screenX = x;
             _screenY = y;
             Bounds = new Rectangle(x, y, BaseWidth(type), BaseHeight(type));
-            if (type == WidgetType.DayClock || type == WidgetType.AnalogClock || type == WidgetType.PlainWeather || type == WidgetType.MinimalClock)
+            if (type == WidgetType.DayClock || type == WidgetType.AnalogClock || type == WidgetType.PlainWeather || type == WidgetType.MinimalClock || type == WidgetType.GlowLyrics)
                 StyleMode = 3; // Float directly on wallpaper with zero box/clutter
             CustomAccent = Color.FromArgb(_state.Settings.DayClockAccentColorArgb);
             if (!previewOnly) UpdateStockWidget();
-            if (!previewOnly && (type == WidgetType.AnalogClock || type == WidgetType.VinylPlayer))
+            if (!previewOnly && (type == WidgetType.AnalogClock || type == WidgetType.VinylPlayer || type == WidgetType.GlowLyrics))
             {
-                // Smooth 20fps sweeping second hand / spinning vinyl (vinyl only repaints while playing -> 0% idle CPU)
-                _analogSweepTimer = new System.Windows.Forms.Timer { Interval = 50 };
+                // Smooth 20fps sweeping second hand / spinning vinyl (vinyl only repaints while playing -> 0% idle CPU).
+                // Glow lyrics runs at 30fps but only repaints when the scroll or the sung sweep moved.
+                _analogSweepTimer = new System.Windows.Forms.Timer { Interval = type == WidgetType.GlowLyrics ? 33 : 50 };
                 _analogSweepTimer.Tick += (_, _) =>
                 {
                     if (IsDisposed || !Visible) return;
                     if (type == WidgetType.VinylPlayer && !_state.Media.IsPlaying) return;
+                    if (type == WidgetType.GlowLyrics && !AdvanceGlowLyrics()) return;
                     RenderNow();
                 };
                 _analogSweepTimer.Start();
@@ -148,6 +150,7 @@ namespace OpenPixel.UI
             WidgetType.OnlineFriends => 296,
             WidgetType.GitHubGraph => 480,
             WidgetType.AiUsage => 300,
+            WidgetType.GlowLyrics => 560,
             WidgetType.MinimalClock => 260,
             WidgetType.VinylPlayer => 292,
             WidgetType.AlbumCard => 196,
@@ -177,6 +180,7 @@ namespace OpenPixel.UI
             WidgetType.OnlineFriends => 196,
             WidgetType.GitHubGraph => 188,
             WidgetType.AiUsage => 206,
+            WidgetType.GlowLyrics => 230,
             WidgetType.MinimalClock => 116,
             WidgetType.VinylPlayer => 116,
             WidgetType.AlbumCard => 196,
@@ -451,6 +455,7 @@ namespace OpenPixel.UI
                     case WidgetType.OnlineFriends: DrawOnlineFriends(ink, muted, faint, accent); break;
                     case WidgetType.GitHubGraph: DrawGitHubGraph(ink, muted, accent); break;
                     case WidgetType.AiUsage: DrawAiUsage(ink, muted, accent); break;
+                    case WidgetType.GlowLyrics: DrawGlowLyrics(); break;
                 }
                 return true;
             }
@@ -663,6 +668,7 @@ namespace OpenPixel.UI
                     case WidgetType.OnlineFriends: DrawOnlineFriends(ink, muted, faint, accent); break;
                     case WidgetType.GitHubGraph: DrawGitHubGraph(ink, muted, accent); break;
                     case WidgetType.AiUsage: DrawAiUsage(ink, muted, accent); break;
+                    case WidgetType.GlowLyrics: DrawGlowLyrics(); break;
                     case WidgetType.CustomTile: DrawCustomTile(ink, muted, faint, accent); break;
                     default: DrawPcStats(ink, muted, faint); break;
                 }
@@ -690,6 +696,7 @@ namespace OpenPixel.UI
                         WidgetType.VinylPlayer => "Vinyl Player",
                         WidgetType.AlbumCard => "Album Cover",
                         WidgetType.LyricsCard => "Live Lyrics",
+                        WidgetType.GlowLyrics => "Glow Lyrics",
                         _ => WidgetType.ToString()
                     };
                     var tagR = new RectangleF(8.0f, 6.0f, Math.Clamp(tag.Length * 6.0f + 14.0f, 54.0f, 108.0f), 17.0f);
@@ -1725,6 +1732,153 @@ namespace OpenPixel.UI
             _renderer.AddHitRegion("dw-alb-next", nextR, () => { WindowsSystemHooks.MediaNextTrack(_state); ForceRenderNow(); });
         }
 
+        // ---- Glow Lyrics: text-only synced lyrics with a white glow, straight on the wallpaper ----
+        private static readonly SkiaSharp.SKTypeface GlowBold =
+            SkiaSharp.SKTypeface.FromFamilyName("Segoe UI", SkiaSharp.SKFontStyle.Bold) ?? SkiaSharp.SKTypeface.Default;
+        private Bitmap _glowBmp;
+        private float _glowSmooth;
+        private long _glowLastTick;
+        private string _glowFrameKey = "";
+
+        private (bool HasSession, bool Fetching, List<LyricLine> Lines, int Active, float LineProg) GlowLyricsSnapshot()
+        {
+            lock (_state.SyncRoot)
+            {
+                var m = _state.Media;
+                var lines = m.Lyrics != null ? new List<LyricLine>(m.Lyrics) : new List<LyricLine>();
+                int act = lines.Count > 0 ? Math.Clamp(m.ActiveLyricIndex, -1, lines.Count - 1) : -1;
+                float prog = 0.0f;
+                if (act >= 0)
+                {
+                    double start = lines[act].TimestampSec;
+                    double next = act + 1 < lines.Count ? lines[act + 1].TimestampSec : start + 4.0;
+                    prog = Math.Clamp((float)((m.PositionSec + 0.18 - start) / Math.Max(0.4, next - start)), 0.0f, 1.0f);
+                }
+                return (m.HasSession, m.LyricsFetching, lines, act, prog);
+            }
+        }
+
+        // Advances the scroll animation; true when the next frame would look different.
+        private bool AdvanceGlowLyrics()
+        {
+            long now = Environment.TickCount64;
+            float dt = _glowLastTick == 0 ? 0.033f : Math.Clamp((now - _glowLastTick) / 1000.0f, 0.001f, 0.1f);
+            _glowLastTick = now;
+
+            var snap = GlowLyricsSnapshot();
+            float target = Math.Max(0, snap.Active);
+            if (_state.Settings.ReduceMotion || MathF.Abs(target - _glowSmooth) > 6.0f) _glowSmooth = target;
+            else
+            {
+                _glowSmooth += (target - _glowSmooth) * (1.0f - MathF.Exp(-dt * 10.0f));
+                if (MathF.Abs(target - _glowSmooth) < 0.002f) _glowSmooth = target;
+            }
+            string key = $"{snap.HasSession}|{snap.Fetching}|{snap.Lines.Count}|{snap.Active}|{(int)(_glowSmooth * 300)}|{(int)(snap.LineProg * 150)}|{_state.Media.Title}";
+            if (key == _glowFrameKey) return false;
+            _glowFrameKey = key;
+            return true;
+        }
+
+        private void DrawGlowLyrics()
+        {
+            int w = Math.Max(1, Width), h = Math.Max(1, Height);
+            float k = ScalePercent / 100.0f;
+            var snap = GlowLyricsSnapshot();
+            if (_glowBmp == null || _glowBmp.Width != w || _glowBmp.Height != h)
+            {
+                _glowBmp?.Dispose();
+                _glowBmp = new Bitmap(w, h, PixelFormat.Format32bppPArgb);
+            }
+
+            BitmapData bd = _glowBmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.WriteOnly, PixelFormat.Format32bppPArgb);
+            try
+            {
+                var info = new SkiaSharp.SKImageInfo(w, h, SkiaSharp.SKColorType.Bgra8888, SkiaSharp.SKAlphaType.Premul);
+                using var surface = SkiaSharp.SKSurface.Create(info, bd.Scan0, bd.Stride);
+                var c = surface.Canvas;
+                c.Clear(SkiaSharp.SKColors.Transparent);
+
+                float cx = w * 0.5f;
+                float maxW = w - 40.0f * k;
+                if (snap.Lines.Count == 0)
+                {
+                    string msg = !snap.HasSession ? "Play a song to see lyrics"
+                        : snap.Fetching ? "Searching lyrics…" : "No synced lyrics for this track";
+                    using var f = new SkiaSharp.SKFont(GlowBold, 17.0f * k) { Edging = SkiaSharp.SKFontEdging.Antialias, Subpixel = true };
+                    GlowText(c, msg, f, cx, h * 0.5f, 200, 110, 7.0f * k);
+                }
+                else
+                {
+                    float rowPitch = 44.0f * k;
+                    float centerY = h * 0.5f;
+                    float fadeBand = h * 0.32f;
+                    int from = Math.Max(0, (int)_glowSmooth - 3), to = Math.Min(snap.Lines.Count - 1, (int)_glowSmooth + 4);
+                    for (int i = from; i <= to; ++i)
+                    {
+                        float rel = i - _glowSmooth;
+                        float y = centerY + rel * rowPitch;
+                        float edge = Math.Clamp(MathF.Min(y, h - y) / fadeBand, 0.0f, 1.0f);
+                        edge = edge * edge * (3.0f - 2.0f * edge);
+                        if (edge <= 0.02f) continue;
+
+                        bool isAct = i == snap.Active;
+                        string text = snap.Lines[i].Text ?? "";
+                        float baseSz = (isAct ? 27.0f : 17.0f) * k;
+                        using var f = new SkiaSharp.SKFont(GlowBold, baseSz) { Edging = SkiaSharp.SKFontEdging.Antialias, Subpixel = true };
+                        float meas = f.MeasureText(text);
+                        if (meas > maxW && meas > 1.0f)
+                        {
+                            f.Size = Math.Max(11.0f * k, baseSz * (maxW / meas));
+                            meas = f.MeasureText(text);
+                        }
+
+                        if (isAct)
+                        {
+                            // Unsung part dim with a faint glow; the sung part sweeps in bright with a strong glow.
+                            GlowText(c, text, f, cx, y, (byte)(120 * edge), (byte)(60 * edge), 9.0f * k);
+                            float left = cx - meas * 0.5f;
+                            float sweep = (meas + 6.0f) * Math.Clamp(snap.LineProg * 1.05f, 0.03f, 1.0f);
+                            c.Save();
+                            c.ClipRect(new SkiaSharp.SKRect(left - 40.0f * k, 0, left + sweep, h));
+                            GlowText(c, text, f, cx, y, (byte)(255 * edge), (byte)(230 * edge), 11.0f * k);
+                            c.Restore();
+                        }
+                        else
+                        {
+                            float dist = MathF.Abs(rel);
+                            byte a = (byte)(Math.Clamp(0.62f - dist * 0.12f, 0.18f, 0.62f) * 255 * edge);
+                            GlowText(c, text, f, cx, y, a, (byte)(a * 0.45f), 6.0f * k);
+                        }
+                    }
+                }
+                c.Flush();
+            }
+            finally { _glowBmp.UnlockBits(bd); }
+
+            _renderer.G.DrawImageUnscaled(_glowBmp, 0, 0);
+        }
+
+        // White text, centred on (cx, cy), over a blurred copy of itself as the glow.
+        private static void GlowText(SkiaSharp.SKCanvas c, string text, SkiaSharp.SKFont f, float cx, float cy,
+            byte textAlpha, byte glowAlpha, float sigma)
+        {
+            if (string.IsNullOrEmpty(text)) return;
+            var fm = f.Metrics;
+            float baseY = cy - (fm.Ascent + fm.Descent) * 0.5f;
+            if (glowAlpha > 0)
+            {
+                using var glow = new SkiaSharp.SKPaint
+                {
+                    Color = new SkiaSharp.SKColor(255, 255, 255, glowAlpha),
+                    IsAntialias = true,
+                    MaskFilter = SkiaSharp.SKMaskFilter.CreateBlur(SkiaSharp.SKBlurStyle.Normal, sigma)
+                };
+                c.DrawText(text, cx, baseY, SkiaSharp.SKTextAlign.Center, f, glow);
+            }
+            using var p = new SkiaSharp.SKPaint { Color = new SkiaSharp.SKColor(255, 255, 255, textAlpha), IsAntialias = true };
+            c.DrawText(text, cx, baseY, SkiaSharp.SKTextAlign.Center, f, p);
+        }
+
         private void DrawLyricsCard(Color ink, Color muted, Color accent)
         {
             float k = ScalePercent / 100.0f;
@@ -2652,6 +2806,9 @@ namespace OpenPixel.UI
                 if (_ownsRenderer) _renderer.Dispose();
                 _photo?.Dispose();
                 _photo = null;
+                _analogSweepTimer?.Dispose();
+                _glowBmp?.Dispose();
+                _glowBmp = null;
             }
             base.Dispose(disposing);
         }
@@ -3566,6 +3723,7 @@ namespace OpenPixel.UI
                 WidgetType.OnlineFriends => "Online Friends",
                 WidgetType.GitHubGraph => "GitHub Graph",
                 WidgetType.AiUsage => "AI Usage",
+                WidgetType.GlowLyrics => "Glow Lyrics",
                 WidgetType.CustomTile => "Custom Tile",
                 _ => _widget.WidgetType.ToString()
             };

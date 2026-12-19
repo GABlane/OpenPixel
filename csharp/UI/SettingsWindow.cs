@@ -3521,6 +3521,7 @@ namespace OpenPixel.UI
                 ("vinylplayer",  "Vinyl player",   "Spinning vinyl disc with album label and glass playback controls.", WidgetType.VinylPlayer),
                 ("albumcard",    "Album cover",    "Square full-bleed album artwork card with bottom playback scrim.", WidgetType.AlbumCard),
                 ("lyricscard",   "Live lyrics",    "Translucent floating synced lyrics card with track header & progress bar.", WidgetType.LyricsCard),
+                ("glowlyrics",   "Glow lyrics",    "Just the synced lyrics, glowing white on your wallpaper. No card or background.", WidgetType.GlowLyrics),
                 ("nowplaying",   "Now Playing",    "Album art, song name, artist and play/pause matching your theme or song gradient.", WidgetType.NowPlaying),
                 ("analogclock", "Analog clock",  "Smooth sweeping analog clock with live moving hands.", WidgetType.AnalogClock),
                 ("flipclock",   "Flip clock",    "Retro split-flap digital clock cards with live seconds.", WidgetType.FlipClock),
