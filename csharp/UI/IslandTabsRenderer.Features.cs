@@ -161,7 +161,7 @@ namespace OpenPixel.UI
             return path.Substring(0, 10) + "…" + path.Substring(path.Length - tail);
         }
 
-        private static string Compact(long value)
+        internal static string Compact(long value)
         {
             if (value >= 1_000_000_000) return (value / 1_000_000_000.0).ToString("0.0", CultureInfo.InvariantCulture) + "B";
             if (value >= 1_000_000) return (value / 1_000_000.0).ToString("0.0", CultureInfo.InvariantCulture) + "M";
@@ -169,7 +169,7 @@ namespace OpenPixel.UI
             return value.ToString(CultureInfo.InvariantCulture);
         }
 
-        private static string Money(double value)
+        internal static string Money(double value)
             => "$" + value.ToString(value >= 10.0 ? "0.00" : "0.000", CultureInfo.InvariantCulture);
 
         private static string SizeText(long bytes)

@@ -167,7 +167,8 @@ namespace OpenPixel.Core
         VinylPlayer = 21,
         AlbumCard = 22,
         LyricsCard = 23,
-        GitHubGraph = 24
+        GitHubGraph = 24,
+        AiUsage = 25
     }
 
     public enum TopPopupType

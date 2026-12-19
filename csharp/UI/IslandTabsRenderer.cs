@@ -577,6 +577,7 @@ namespace OpenPixel.UI
             "photos" => "image",
             "friends" => "users",
             "github" => "github",
+            "aiusage" => "activity",
             "quote" => "quote",
             "countdown" => "hourglass",
             _ => "layout-grid"
@@ -599,6 +600,7 @@ namespace OpenPixel.UI
             "photos" => "Photos",
             "friends" => "Online friends",
             "github" => "GitHub",
+            "aiusage" => "AI usage",
             "quote" => "Daily quote",
             "countdown" => "Countdown",
             _ => wid ?? "Widget"
@@ -4437,6 +4439,7 @@ namespace OpenPixel.UI
                 "quote" => WidgetType.DailyQuote,
                 "friends" => WidgetType.OnlineFriends,
                 "github" => WidgetType.GitHubGraph,
+                "aiusage" => WidgetType.AiUsage,
                 _ => WidgetType.DayClock
             };
 
@@ -4475,7 +4478,7 @@ namespace OpenPixel.UI
 
                     float cx = t.X + t.Width * 0.5f;
                     float daySz = Math.Clamp(t.Height * 0.25f, 13.0f, 20.0f);
-                    UiFonts.DrawSkiaTrackedText(r.G, useAnurati: true, daySz, weekday, cx, t.Y + 10.0f, 3.0f, inkCol);
+                    UiFonts.DrawSkiaTrackedText(r.G, state.Settings.DayClockFont, daySz, weekday, cx, t.Y + 10.0f, 3.0f, inkCol);
                     float dateSz = Math.Clamp(t.Height * 0.13f, 9.0f, 12.0f);
                     UiFonts.DrawSkiaTrackedText(r.G, useAnurati: false, dateSz, dateStr, cx, t.Y + t.Height * 0.46f, 1.0f, Color.FromArgb(210, inkCol.R, inkCol.G, inkCol.B));
                     float timeSz = Math.Clamp(t.Height * 0.14f, 9.5f, 12.5f);
@@ -4815,15 +4818,9 @@ namespace OpenPixel.UI
                     float plusCx = t.Right - 18, plusCy = t.Y + 15;
                     r.FillCircle(plusCx, plusCy, 10.0f, Color.FromArgb(30, 255, 255, 255));
                     r.DrawLucideIcon("plus", plusCx, plusCy, 10.5f, theme.TextPrimary);
-                    r.AddHitRegion("w-todo-add", new RectangleF(plusCx - 12, plusCy - 12, 24, 24), () =>
-                    {
-                        string task = TextPromptForm.Ask("New task", "Add a to-do item:", "");
-                        if (!string.IsNullOrWhiteSpace(task))
-                        {
-                            state.TodoList.Add(new TodoItem { Text = task.Trim(), Done = false });
-                            ConfigManager.FlushPersistentCollectionsIfChanged(state);
-                        }
-                    });
+                    // Same To-Do window as the desktop widget: add several, tick, edit, remove.
+                    r.AddHitRegion("w-todo-add", new RectangleF(plusCx - 12, plusCy - 12, 24, 24),
+                        () => TodoListWindow.ShowShared(state));
 
                     int rowCount = Math.Min(2, state.TodoList.Count);
                     if (rowCount == 0)
@@ -4874,6 +4871,30 @@ namespace OpenPixel.UI
                             ? "Discord · Xbox · Steam" : state.OnlineFriends.StatusNote;
                         r.DrawTextStr(why, new RectangleF(t.X + 14, t.Y + 33, t.Width - 24, 16), 9.0f, false, theme.TextMuted);
                     }
+                    break;
+                }
+
+                case "aiusage":
+                {
+                    ClaudePlanUsageService.EnsureFresh(state);
+                    var u = state.AiUsage;
+                    r.DrawTextStr("Claude", new RectangleF(t.X + 12, t.Y + 9, t.Width - 24, 18), 10.6f, true, theme.TextPrimary);
+                    if (!u.PlanHasData)
+                    {
+                        r.DrawTextStr(u.PlanLoading ? "Reading limits…" : (string.IsNullOrWhiteSpace(u.PlanError) ? "No limits yet" : u.PlanError),
+                            new RectangleF(t.X + 12, t.Y + 32, t.Width - 24, 16), 9.0f, false, theme.TextMuted);
+                        break;
+                    }
+                    void Bar(float by, string label, double used)
+                    {
+                        Color sev = used >= 90 ? Color.FromArgb(255, 255, 84, 74) : used >= 75 ? Color.FromArgb(255, 255, 190, 40) : Color.FromArgb(255, 48, 209, 88);
+                        r.DrawTextStr($"{label} {Math.Max(0, 100 - used):0}% left", new RectangleF(t.X + 12, by, t.Width - 24, 13), 8.4f, false, theme.TextMuted);
+                        var tr = new RectangleF(t.X + 12, by + 14, t.Width - 24, 4);
+                        r.FillRoundedRect(tr, 2, Color.FromArgb(40, 255, 255, 255));
+                        r.FillRoundedRect(new RectangleF(tr.X, tr.Y, Math.Max(4, tr.Width * (float)Math.Clamp(used / 100.0, 0, 1)), tr.Height), 2, sev);
+                    }
+                    Bar(t.Y + 27, "5h", u.PlanSessionPct);
+                    Bar(t.Y + 47, "Week", u.PlanWeekPct);
                     break;
                 }
 
