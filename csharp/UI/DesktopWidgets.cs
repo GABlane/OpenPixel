@@ -275,6 +275,9 @@ namespace OpenPixel.UI
                     => minute + ":" + DateTime.Now.Second + ":" + look,
                 WidgetType.NowPlaying or WidgetType.DayClock
                     => minute + ":" + look + ":" + mediaKey,
+                // Repaint when the sung line changes, not only once a minute.
+                WidgetType.LyricsCard
+                    => minute + ":" + look + ":" + mediaKey + ":" + _state.Media.ActiveLyricIndex + ":" + _state.Media.Lyrics?.Count + ":" + _state.Media.LyricsFetching,
                 // Repaint as soon as a fetch starts or lands, not at the next minute.
                 WidgetType.GitHubGraph
                     => minute + ":" + look + ":" + _state.GitHub.FetchedMs + ":" + _state.GitHub.Loading + ":" + _state.GitHub.SelectedYear,
@@ -1739,6 +1742,14 @@ namespace OpenPixel.UI
         private float _glowSmooth;
         private long _glowLastTick;
         private string _glowFrameKey = "";
+        private readonly List<RectangleF> _glowLineRects = new();
+
+        private int GlowHoverIndex()
+        {
+            for (int i = 0; i < _glowLineRects.Count; ++i)
+                if (_glowLineRects[i].Contains(_hoverX, _hoverY)) return i;
+            return -1;
+        }
 
         private (bool HasSession, bool Fetching, List<LyricLine> Lines, int Active, float LineProg) GlowLyricsSnapshot()
         {
@@ -1773,7 +1784,7 @@ namespace OpenPixel.UI
                 _glowSmooth += (target - _glowSmooth) * (1.0f - MathF.Exp(-dt * 10.0f));
                 if (MathF.Abs(target - _glowSmooth) < 0.002f) _glowSmooth = target;
             }
-            string key = $"{snap.HasSession}|{snap.Fetching}|{snap.Lines.Count}|{snap.Active}|{(int)(_glowSmooth * 300)}|{(int)(snap.LineProg * 150)}|{_state.Media.Title}";
+            string key = $"{snap.HasSession}|{snap.Fetching}|{snap.Lines.Count}|{snap.Active}|{(int)(_glowSmooth * 300)}|{(int)(snap.LineProg * 150)}|{_state.Media.Title}|{GlowHoverIndex()}";
             if (key == _glowFrameKey) return false;
             _glowFrameKey = key;
             return true;
@@ -1797,6 +1808,7 @@ namespace OpenPixel.UI
                 using var surface = SkiaSharp.SKSurface.Create(info, bd.Scan0, bd.Stride);
                 var c = surface.Canvas;
                 c.Clear(SkiaSharp.SKColors.Transparent);
+                _glowLineRects.Clear();
 
                 float cx = w * 0.5f;
                 float maxW = w - 40.0f * k;
@@ -1832,6 +1844,18 @@ namespace OpenPixel.UI
                             meas = f.MeasureText(text);
                         }
 
+                        // Click a line to jump the song to it; the hit box hugs the text.
+                        var hit = new RectangleF(cx - meas * 0.5f - 10.0f * k, y - f.Size * 0.75f, meas + 20.0f * k, f.Size * 1.5f);
+                        bool hov = hit.Contains(_hoverX, _hoverY);
+                        _glowLineRects.Add(hit);
+                        double seekSec = snap.Lines[i].TimestampSec;
+                        if (seekSec >= 0.0)
+                            _renderer.AddHitRegion($"glow-line-{i}", hit, () =>
+                            {
+                                WindowsSystemHooks.SeekMediaPosition(_state, seekSec);
+                                ForceRenderNow();
+                            });
+
                         if (isAct)
                         {
                             // Unsung part dim with a faint glow; the sung part sweeps in bright with a strong glow.
@@ -1846,7 +1870,8 @@ namespace OpenPixel.UI
                         else
                         {
                             float dist = MathF.Abs(rel);
-                            byte a = (byte)(Math.Clamp(0.62f - dist * 0.12f, 0.18f, 0.62f) * 255 * edge);
+                            float a01 = hov ? 0.92f : Math.Clamp(0.62f - dist * 0.12f, 0.18f, 0.62f);
+                            byte a = (byte)(a01 * 255 * edge);
                             GlowText(c, text, f, cx, y, a, (byte)(a * 0.45f), 6.0f * k);
                         }
                     }
